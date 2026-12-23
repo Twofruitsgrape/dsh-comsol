@@ -30,7 +30,7 @@
 
 ### 环境要求
 
-- COMSOL Multiphysics **6.0 – 6.3**（已在 **6.2** 上完整实测），本地安装 + 有效许可证
+- COMSOL Multiphysics **6.0 – 6.4**（已在 **6.2** 与 **6.4** 上完整实测），本地安装 + 有效许可证。多版本共存时默认选择 6.0–6.4 内最新版本；可用工具参数 `version` 或环境变量 `COMSOL_MCP_VERSION` 指定，6.5+ 属于未验证的显式选择
 - Python **3.10+**（由 MCP 服务器自动使用 `MPh` 连接 COMSOL，不需要装 Java）
 - Windows 已完整验证；Linux/macOS 理论上可用（`comsolmphserver` / `comsolmphclient` 路径由 MPh 自动发现）
 
@@ -78,8 +78,9 @@
 
 ### 安全设计
 
-- **任何修改或求解之前自动快照**到 `<工作区>/.comsol-mcp/history/`（可用 `COMSOL_MCP_AUTOSNAPSHOT=0` 关闭）；
+- **每次模型修改/求解工具调用前自动快照**到 `<工作区>/.comsol-mcp/history/`；快照失败即停止本次修改。仅可用 `COMSOL_MCP_AUTOSNAPSHOT=0` 显式关闭；节流需显式设置 `COMSOL_MCP_AUTOSNAPSHOT_MIN_INTERVAL` 秒数；
 - `comsol_save_model` **默认绝不覆盖原文件**，除非显式 `allow_overwrite=True`；
+- 只管理本次会话启动的桌面窗口，不关闭用户已有/借用的窗口；临时导出节点使用碰撞安全标签；指定导出文件已存在时先报错；
 - 不依赖"暴力杀进程"：COMSOL 窗口由用户正常关闭（强制杀会破坏服务器会话，见排障文档）；
 - `comsol_run_python`（任意代码执行）默认关闭，需设置 `COMSOL_MCP_ALLOW_CODE=1`。
 
@@ -115,7 +116,7 @@ conversation, and the results are waiting for you in the COMSOL UI when the agen
 
 ### Requirements
 
-- COMSOL Multiphysics **6.0 – 6.3** (fully tested on **6.2**), local install with a valid license.
+- COMSOL Multiphysics **6.0 – 6.4** (fully tested on **6.2** and **6.4**), local install with a valid license. With multiple releases installed, the newest release in that verified range is preferred; use `version` or `COMSOL_MCP_VERSION` to pin one. 6.5+ is an explicit, unverified opt-in.
 - Python **3.10+** — the server uses `MPh`; no separate Java setup needed.
 - Windows is fully verified; Linux/macOS should work (executables are discovered by MPh).
 
@@ -134,8 +135,7 @@ and configure themselves; per-agent paths are in [docs/agents.md](docs/agents.md
 
 ### Safety
 
-Automatic snapshots before every modification, no overwriting of your original `.mph` unless you
-explicitly allow it, and the COMSOL desktop window is never force-killed.
+Automatic fail-closed snapshots before each mutating tool call, no overwriting of existing save/export targets unless explicitly allowed, collision-safe temporary export tags, and ownership-scoped desktop handling (only windows launched by the session are closed; the desktop itself is never force-killed).
 
 ### License
 

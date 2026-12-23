@@ -20,6 +20,9 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const PROVIDER_NAME = 'dsh-comsol'
+// Matches the rank DSH assigns to packaged/bundled skills. Current DSH
+// releases validate this field before accepting a provider candidate.
+const BUNDLED_SKILL_RANK = 600
 const SKILL_DIR = new URL('./assets/comsol-dsh/', import.meta.url)
 const SKILL_URL = new URL('SKILL.md', SKILL_DIR)
 const RESOURCE_BASE = { kind: 'directory', path: fileURLToPath(SKILL_DIR) }
@@ -70,6 +73,7 @@ const provider = {
       invocation: INVOCATION,
       provider: PROVIDER_NAME,
       source: 'bundled',
+      rank: BUNDLED_SKILL_RANK,
       resourceBase: RESOURCE_BASE,
       locator: fileURLToPath(SKILL_URL),
     }]

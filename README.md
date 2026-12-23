@@ -23,10 +23,15 @@ installing.
 
 Requirements on the machine:
 
-- **COMSOL Multiphysics 6.0 - 6.3** with a valid license (fully verified on 6.2)
+- **COMSOL Multiphysics 6.0 - 6.4** with a valid license (fully verified on **6.2** and **6.4**)
 - **Python 3.10+** with the `mcp` package: `pip install mcp`
   (plus `MPh>=1.4` and `tomlkit` if you prefer `pip install -e assets/engine`)
 - Windows desktop session (the COMSOL window is shown live; headless works too)
+
+When several COMSOL releases are installed, the runners prefer the newest release
+in the verified 6.0-6.4 range instead of silently choosing a newer, unverified one.
+Use `--version 6.2` or `--version 6.4` (or `COMSOL_MCP_VERSION`) to pin a release;
+6.5+ is opt-in and currently outside the tested range.
 
 ## What ships inside
 
@@ -49,8 +54,10 @@ upgrades can never break plugin loading through version resolution.
 ```powershell
 # offline preflight (starts nothing)
 python assets/comsol-dsh/scripts/run_workflow.py --model "<abs>.mph" --home "<dir>" --check
-# steady workflow: params -> mesh -> solve -> plot -> save
+# steady workflow: params (optional) -> solve -> plot -> save; existing mesh/solver settings stay unchanged
 python assets/comsol-dsh/scripts/run_workflow.py --model "<abs>.mph" --home "<dir>" --set-param I=200[A] --save-as "<out>.mph"
+# opt in explicitly to mesh refinement and/or a stricter solver tolerance
+python assets/comsol-dsh/scripts/run_workflow.py --model "<abs>.mph" --home "<dir>" --refine-mesh --tweak-solver
 # transient workflow: time-varying BC -> Time Dependent study -> solve -> results on screen
 python assets/comsol-dsh/scripts/run_transient.py --model "<abs>.mph" --home "<dir>" --save-as "<out>.mph" --allow-code
 ```
@@ -60,10 +67,33 @@ Full playbook, hard rules and field-tested COMSOL 6.2 traps:
 
 ## Verified
 
-COMSOL 6.2 + MPh 1.4 + Python 3.12 on the busbar electro-thermal case:
+COMSOL 6.2 / 6.4 + MPh 1.4 + Python 3.12 on the busbar electro-thermal case:
 steady solve `T` 337.7-349.8 K; transient ramp `Tbc(t)=293.15+60(1-e^(-t/15))`
 on the convective ambient, 61 time steps, maxT 293.15 -> 307.90 K; zero
-leftover locks/processes; 35 skill + 58 engine offline tests green.
+leftover locks/processes; the offline suite now covers 44 skill + 74 engine tests
+(including ownership, snapshot failure, unique temp tags and live-progress timing).
+
+The transient runner validates a finite multi-step series and the response
+direction implied by `--delta-k`; its printed columns are labelled with `--expr`.
+It preserves pre-existing function/study tags by stopping on a collision and uses
+collision-free temporary export tags and CSV names. `run_workflow.py --no-close`
+now holds the owned desktop session open and cleans up after you close it.
+
+Known COMSOL 6.2 / 6.4 behaviour seen in real validation: when `createAutoSequences`
+is unavailable, the transient runner rolls back its optional solver-sequence
+prebuild and lets `study.run()` create the sequence. The solve still succeeds,
+but the requested transient `--rtol`, `--initstep`, and `--maxstep` values are
+not applied on that fallback path; inspect the `SOLVER:` line in the run log.
+
+Real-machine validation on 2026-12-23 against COMSOL 6.2 and 6.4 also caught and fixed
+things unit mocks missed: the MPh client backend must be pinned together
+with the server release, the real SWT desktop needs two WM_CLOSE requests and a
+native control-ID match for the localized "No" button, and a transient
+"server busy" during plot listing must be retried rather than converted to an
+empty plot list. COMSOL 6.4 additionally relaunches `ComsolUI.exe` and exposes a
+larger `ActiproWindowChromeShadow` helper window; the engine now discovers the
+new UI only when its command line targets the session's own port and filters
+the shadow before sending close requests.
 
 ## License
 

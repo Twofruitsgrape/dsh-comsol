@@ -53,13 +53,42 @@ def test_pick_installation_reports_available_versions(monkeypatch):
     ]
     monkeypatch.setattr(env, "find_installations", lambda: fake)
 
-    assert env.pick_installation().version == "6.2"          # newest by default
+    assert env.pick_installation().version == "6.2"          # newest verified release
     assert env.pick_installation("6.1").version == "6.1"     # exact match
     assert env.pick_installation("6").version == "6.2"       # prefix match
 
     with pytest.raises(ComsolMcpError) as excinfo:
         env.pick_installation("5.6")
     assert "6.1" in str(excinfo.value) and "6.2" in str(excinfo.value)
+
+
+def test_pick_installation_prefers_verified_range_over_newer_release(monkeypatch):
+    fake = [
+        env.Install("6.5", Path("/new"), Path("/new/server"), None, None),
+        env.Install("6.4", Path("/verified64"), Path("/verified64/server"), None, None),
+        env.Install("6.2", Path("/verified"), Path("/verified/server"), None, None),
+        env.Install("6.3", Path("/supported"), Path("/supported/server"), None, None),
+    ]
+    monkeypatch.setattr(env, "find_installations", lambda: fake)
+    monkeypatch.delenv("COMSOL_MCP_VERSION", raising=False)
+    assert env.pick_installation().version == "6.4"
+    assert env.pick_installation("6.4").version == "6.4"
+
+
+def test_pick_installation_honours_version_environment_and_falls_back(monkeypatch, caplog):
+    fake = [
+        env.Install("6.5", Path("/new"), Path("/new/server"), None, None),
+        env.Install("6.2", Path("/verified"), Path("/verified/server"), None, None),
+    ]
+    monkeypatch.setattr(env, "find_installations", lambda: fake)
+    monkeypatch.setenv("COMSOL_MCP_VERSION", "6.2")
+    assert env.pick_installation().version == "6.2"
+
+    monkeypatch.setattr(env, "find_installations", lambda: fake[:1])
+    monkeypatch.delenv("COMSOL_MCP_VERSION", raising=False)
+    with caplog.at_level("WARNING"):
+        assert env.pick_installation().version == "6.5"
+    assert "verified 6.0-6.4" in caplog.text
 
 
 def test_pick_installation_without_any_install(monkeypatch):

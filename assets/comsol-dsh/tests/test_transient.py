@@ -45,14 +45,18 @@ def test_edit_code_wires_function_into_boundary():
     assert 'Tbc(t)' in code or 'FN + "(t)"' in code
     assert "Transient" in code and "Time" in code      # both step type names tried
     assert "funcunit" not in code and "argunit" not in code
+    assert "already exists" in code
+    assert "Roll back only nodes created by this call" in code
 
 
-def test_solver_code_drops_empty_shells_and_uses_real_api():
+def test_solver_code_preserves_existing_solutions_and_uses_real_api():
     code = rt.solver_code("std2", "time", "1e-4", "0.05", "2")
     assert "createAutoSequences" in code
     # these APIs do not exist on 6.2 and must not be called
     assert "createSolver" not in code
     assert "createAutoSequencesAll" not in code
+    assert "dropped_empty" not in code
+    assert 'tag = "sol_" + ST' in code and 'tag + "_ai"' in code
 
 
 def test_verify_code_avoids_gui_only_numerical_op():
@@ -60,6 +64,7 @@ def test_verify_code_avoids_gui_only_numerical_op():
     assert '"Data"' in code and "filename" in code
     # numerical().create is GUI-context-only; must not appear
     assert "numerical" not in code
+    assert "vdtrans_ai" in code
 
 
 def test_reshape_timeseries_from_comsol_data_csv(tmp_path):
@@ -75,9 +80,9 @@ def test_reshape_timeseries_from_comsol_data_csv(tmp_path):
     series = rt.reshape_timeseries(str(csv))
     assert series["nodes"] == 3
     assert series["steps"] == 4
-    assert series["maxT"][0] == 293.15
-    assert series["maxT"][-1] == 300.0     # max over nodes at the last step
-    assert series["minT"] == [293.15, 294.0, 296.0, 298.0]
+    assert series["max"][0] == 293.15
+    assert series["max"][-1] == 300.0     # max over nodes at the last step
+    assert series["min"] == [293.15, 294.0, 296.0, 298.0]
 
 
 def test_reshape_timeseries_empty(tmp_path):
@@ -85,3 +90,44 @@ def test_reshape_timeseries_empty(tmp_path):
     csv.write_text("% Model,x\n% Nodes,0\n", encoding="utf-8")
     assert rt.reshape_timeseries(str(csv)) is None
 
+
+def test_verify_series_checks_direction_and_finite_values():
+    rising = {"nodes": 3, "steps": 2, "max": [293.0, 300.0], "min": [292.0, 295.0]}
+    falling = {"nodes": 3, "steps": 2, "max": [300.0, 293.0], "min": [295.0, 292.0]}
+    assert rt.verify_series(rising, "60")[0] is True
+    assert rt.verify_series(falling, "-60")[0] is True
+    assert rt.verify_series(falling, "60")[0] is False
+    assert rt.verify_series({"nodes": 1, "steps": 1, "max": [1.0], "min": [1.0]}, "1")[0] is False
+    assert rt.verify_series({"nodes": 1, "steps": 2, "max": [1.0, float("nan")],
+                             "min": [1.0, 1.0]}, "1")[0] is False
+
+
+def test_shutdown_only_rejects_unverified_port_owner(monkeypatch):
+    monkeypatch.setattr(rw, "port_busy", lambda port: True)
+    monkeypatch.setattr(rt, "_verified_server_pid", lambda port: None)
+    assert rt.shutdown_only(2036) == 1
+
+
+def test_port_flag_requires_matching_integer_port():
+    assert rt._has_port_flag("comsolmphserver.exe -multi on -port 2036", 2036)
+    assert not rt._has_port_flag("comsolmphserver.exe -port 20360", 2036)
+
+
+def test_verified_server_pid_requires_comsol_identity(monkeypatch, capsys):
+    monkeypatch.setattr(rt, "_port_owner_pid", lambda port: 42)
+    monkeypatch.setattr(rt, "_windows_process_info", lambda pid: {
+        "Name": "python.exe", "CommandLine": "python -m http.server 2036"})
+    assert rt._verified_server_pid(2036) is None
+    assert "not a verified COMSOL server" in capsys.readouterr().out
+
+    monkeypatch.setattr(rt, "_windows_process_info", lambda pid: {
+        "Name": "comsolmphserver.exe",
+        "CommandLine": "comsolmphserver.exe -multi on -port 2036"})
+    assert rt._verified_server_pid(2036) == 42
+
+
+def test_open_path_from_desktop_command():
+    quoted = '"ComsolUI.exe" -server localhost -port 2036 -open "C:\\My Models\\b.mp h.mph"'
+    assert rt._open_path_from_command(quoted) == "C:\\My Models\\b.mp h.mph"
+    assert rt._open_path_from_command("comsolmphclient -open simple.mph -x") == "simple.mph"
+    assert rt._open_path_from_command("comsolmphserver -port 2036") is None

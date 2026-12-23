@@ -47,6 +47,7 @@ public static class McpWin {
   [DllImport("user32.dll")] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
 
   public const uint BM_CLICK = 0x00F5;
   public const uint GA_ROOT = 2;
@@ -174,7 +175,22 @@ foreach ($dlg in [McpWin]::TopDialogs()) {
   $owned = Test-Owner $dlg
   $isComsol = $caption -match 'COMSOL'
   if (-not ($owned -or $isComsol)) { continue }
-  foreach ($b in [McpWin]::ChildButtons($dlg)) {
+  $childButtons = [McpWin]::ChildButtons($dlg)
+  # Standard Windows message boxes use IDNO=7 regardless of UI language.
+  # The real zh-CN COMSOL 6.2 dialog labels it "否(&N)"; matching that
+  # localized literal through Windows PowerShell is encoding-sensitive.
+  if ($Names -match '(?i)(^|,)\s*No\s*(,|$)') {
+    foreach ($b in $childButtons) {
+      if ([McpWin]::GetDlgCtrlID($b) -eq 7) {
+        Write-Output "CANDIDATE win32 id=IDNO dialog='$caption' owned=$owned"
+        Raise-Window $dlg
+        [void][McpWin]::SendMessageW($b, [McpWin]::BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)
+        Write-Output "CLICKED: IDNO"
+        exit 0
+      }
+    }
+  }
+  foreach ($b in $childButtons) {
     $label = [McpWin]::WindowText($b)
     if (-not (Match-Name $label)) { continue }
     Write-Output "CANDIDATE win32 name='$label' dialog='$caption' owned=$owned"
@@ -187,4 +203,3 @@ foreach ($dlg in [McpWin]::TopDialogs()) {
 
 Write-Output "NO-BUTTON"
 exit 1
-

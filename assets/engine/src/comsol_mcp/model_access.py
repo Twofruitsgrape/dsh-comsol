@@ -499,11 +499,15 @@ def plot_group_tags(model_java: Any) -> list[str]:
     result nodes whose `isPlotGroup()` is true.
     """
     try:
-        tags = _tags_of(model_java.result())
-    except Exception:
-        return []
+        tags = [str(tag) for tag in model_java.result().tags()]
+    except Exception as exc:
+        # Do not turn a transient "Server is in use by another client" into an
+        # empty plot list. Raising lets Runtime's busy retry see the marker and
+        # retry; swallowing here produced a real false "no plot groups" error
+        # immediately after a solved/rendered desktop session.
+        raise NodeError(f"Could not list COMSOL result/plot nodes: {exc}") from exc
     groups: list[str] = []
-    for tag in [str(tag) for tag in tags]:
+    for tag in tags:
         node = _child(model_java, "result", tag)
         checker = getattr(node, "isPlotGroup", None)
         if callable(checker):

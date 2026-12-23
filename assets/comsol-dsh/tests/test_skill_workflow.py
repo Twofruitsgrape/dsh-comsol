@@ -96,7 +96,7 @@ def test_find_solver_feature_falls_back_and_handles_empty():
 @pytest.mark.parametrize(
     ("current", "override", "expected"),
     [("3", None, "2"), ("4", None, "3"), ("5", None, "4"),
-     ("1", None, "4"), ("weird", None, "4"), ("3", "5", "5"),
+     ("1", None, None), ("weird", None, None), ("3", "5", "5"),
      ("3", "none", None), ("3", "keep", None)],
 )
 def test_pick_hauto(current, override, expected):
@@ -128,7 +128,16 @@ def test_pick_plot_group_auto_first_group_and_substring():
     desc = _desc_with_groups([{"tag": "pg1", "label": "Velocity"},
                               {"tag": "pg2", "label": "Temperature 2"}])
     assert rw.pick_plot_group(desc, "auto")[0] == "pg1"
-    assert rw.pick_plot_group(desc, "unknown-word")[0] == "pg1"
+    assert rw.pick_plot_group(desc, "unknown-word")[0] is None
+
+
+def test_pick_plot_group_auto_follows_heat_transfer_expression():
+    desc = _desc_with_groups([
+        {"tag": "pg1", "label": "Electric Potential (ec)"},
+        {"tag": "pg3", "label": "Temperature (ht)"},
+    ])
+    desc["components"] = [{"physics": [{"type": "HeatTransfer", "label": ""}]}]
+    assert rw.pick_plot_group(desc, "auto")[0] == "pg3"
 
 
 def test_pick_plot_group_no_groups():
@@ -143,8 +152,8 @@ def test_auto_expression_by_physics():
     assert rw.auto_expression(desc(["HeatTransfer"])) == "T"
     assert rw.auto_expression(desc(["SolidMechanics"])) == "solid.mises"
     assert rw.auto_expression(desc(["Electrostatics"])) == "es.normE"
-    assert rw.auto_expression(desc([])) == "T"
-    assert rw.auto_expression({}) == "T"
+    assert rw.auto_expression(desc([])) is None
+    assert rw.auto_expression({}) is None
 
 
 def test_describe_brief_renders_key_facts():
@@ -196,10 +205,71 @@ def test_set_param_bad_input_aborts_before_any_comsol_call():
     assert code == 4
 
 
+def test_unknown_parameter_aborts_before_set():
+    session = _FakeSession(parameters={"R": "1[mm]"})
+    args = _args(set_param=["RYPO=2[mm]"], no_close=True)
+    code = asyncio.run(rw.run_workflow(session, args, Path("m.mph")))
+    assert code == 4
+    assert "comsol_set_parameters" not in session.calls
+
+
+def test_timeout_does_not_postprocess():
+    session = _FakeSession()
+
+    async def call_tool(name, arguments):
+        session.calls.append(name)
+        if name == "comsol_solve_status":
+            payload = {"state": "solving", "progress": {"percent": 10}}
+        else:
+            desc = {"model": {"label": "m.mph"}, "parameters": {
+                "count": 0, "parameters": {}}, "components": [],
+                "studies": [], "solutions": [], "results": {}}
+            payload = desc if name in (
+                "comsol_describe_model", "comsol_get_parameters") else {}
+        return _FakeResult(json.dumps(payload))
+
+    session.call_tool = call_tool
+    code = asyncio.run(rw.run_workflow(
+        session, _args(timeout=0, no_close=False), Path("m.mph")))
+    assert code == 8
+    assert "comsol_evaluate" not in session.calls
+    assert "comsol_export_plot_image" not in session.calls
+    assert "comsol_end_session" in session.calls
+
+
+def test_defaults_keep_mesh_and_solver_unchanged():
+    session = _FakeSession()
+
+    async def call_tool(name, arguments):
+        session.calls.append(name)
+        if name == "comsol_describe_model":
+            payload = {"model": {"label": "m.mph"}, "parameters": {
+                "count": 0, "parameters": {}}, "components": [{
+                    "tag": "comp1", "mesh": [{"tag": "mesh1"}]}],
+                "studies": [], "solutions": [{"tag": "sol1"}], "results": {}}
+        elif name == "comsol_node_tree":
+            payload = {"children": [{"container": "feature", "tag": "s1"}]}
+        elif name == "comsol_solve_status":
+            payload = {"state": "done"}
+        else:
+            payload = {}
+        return _FakeResult(json.dumps(payload))
+
+    session.call_tool = call_tool
+    code = asyncio.run(rw.run_workflow(
+        session, _args(no_mesh=False, no_solver_tweak=False, no_close=True, timeout=1),
+        Path("m.mph")))
+    assert code == 0
+    assert "comsol_mesh" not in session.calls
+    assert "comsol_set_property" not in session.calls
+
+
 def _args(**kwargs):
     ns = dict(set_param=None, no_solver_tweak=True, no_mesh=True,
               study=None, dataset=None, expression="T", plot_hint="auto",
-              timeout=0, no_close=True, allow_code=False, port=2036)
+              timeout=0, no_close=True, allow_code=False, port=2036,
+              version=None, reuse_port=False, refine_mesh=False,
+              tweak_solver=False, hauto=None, hold_max=0, save_as=None)
     ns.update(kwargs)
     return type("A", (), ns)()
 
@@ -207,12 +277,15 @@ def _args(**kwargs):
 class _FakeSession:
     """Minimal stand-in that only answers start/describe/get_parameters."""
 
-    def __init__(self):
+    def __init__(self, parameters=None):
         self.calls = []
+        self.parameters = parameters or {}
 
     async def call_tool(self, name, arguments):
         self.calls.append(name)
-        payload = json.dumps({"model": {"label": "m.mph"}, "parameters": {},
+        payload = json.dumps({"model": {"label": "m.mph"},
+                              "parameters": {"count": len(self.parameters),
+                                             "parameters": self.parameters},
                               "components": [], "studies": [],
                               "solutions": [], "results": {}})
         return _FakeResult(payload)
@@ -227,5 +300,3 @@ class _FakeResult:
 class _FakeText:
     def __init__(self, text):
         self.text = text
-
-

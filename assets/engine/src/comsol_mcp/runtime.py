@@ -169,7 +169,10 @@ class Runtime:
         future = self.submit(fn, *args, **kwargs)
         while not future.done():
             await asyncio.sleep(poll)
-            state, lines = await self.run(self.session.poll_progress)
+            # poll_progress only tails COMSOL's progress file. Do not queue it
+            # behind the blocking COMSOL call on the single-worker executor:
+            # that made "streaming" arrive only after the work had finished.
+            state, lines = await asyncio.to_thread(self.session.poll_progress)
             if not state:
                 continue
             message = ""

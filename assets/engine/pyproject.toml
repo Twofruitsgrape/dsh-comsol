@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "comsol-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "MCP server that lets an AI agent read, modify, mesh, solve and post-process COMSOL Multiphysics models — with the COMSOL desktop visible in real time."
 readme = "README.md"
 requires-python = ">=3.10"

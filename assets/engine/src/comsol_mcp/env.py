@@ -16,6 +16,11 @@ log = logging.getLogger(__name__)
 
 DEFAULT_PORT = 2036
 IS_WINDOWS = sys.platform == "win32"
+# The bundled workflows have been exercised on 6.2 and 6.4 and document support
+# for 6.0-6.4. With several installations present, prefer the newest release in
+# that range instead of silently selecting a newer, unverified major/minor.
+SUPPORTED_MIN = (6, 0)
+SUPPORTED_MAX = (6, 4)
 
 
 @dataclass(frozen=True)
@@ -118,11 +123,12 @@ def pick_installation(version: str | None = None) -> Install:
     if not installs:
         raise ComsolMcpError(
             "No COMSOL Multiphysics installation was found.",
-            hint="Install COMSOL 6.0 or newer (MPh supports 6.0-6.3), or point COMSOL_ROOT "
+            hint="Install COMSOL 6.0 or newer (tested on 6.2 and 6.4), or point COMSOL_ROOT "
                  "at the 'Multiphysics' folder, then call comsol_detect again.",
         )
-    if version:
-        wanted = str(version)
+    requested = version or os.environ.get("COMSOL_MCP_VERSION")
+    if requested:
+        wanted = str(requested)
         matching = sorted(
             (
                 install for install in installs
@@ -136,9 +142,20 @@ def pick_installation(version: str | None = None) -> Install:
             raise ComsolMcpError(
                 f"COMSOL {wanted} was not found (detected: {available}).",
                 hint="Call comsol_detect to list installations, or omit "
-                     "'version' to use the newest.",
+                     "'version' to use the newest verified release.",
             )
         return matching[0]
+    supported = [
+        install for install in installs
+        if SUPPORTED_MIN <= _version_key(install.version) <= SUPPORTED_MAX
+    ]
+    if supported:
+        return supported[0]
+    log.warning(
+        "No COMSOL release in the verified 6.0-6.4 range was found; selecting the newest "
+        "installed release (%s). Set COMSOL_MCP_VERSION to choose a release explicitly.",
+        installs[0].version,
+    )
     return installs[0]
 
 

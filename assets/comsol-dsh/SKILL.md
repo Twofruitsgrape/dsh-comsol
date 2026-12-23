@@ -33,9 +33,12 @@ resident for every DSH session.)
 
 ## Prerequisites (verify once per machine)
 
-- COMSOL Multiphysics **6.0 - 6.3** (fully verified on **6.2**), local install +
+- COMSOL Multiphysics **6.0 - 6.4** (fully verified on **6.2** and **6.4**), local install +
   valid license. MPh auto-discovers it; set `COMSOL_ROOT` (the `.../Multiphysics`
-  folder) only if `comsol-mcp detect` finds nothing.
+  folder) only if `comsol-mcp detect` finds nothing. With several installs the
+  runner prefers the newest release in 6.0-6.4; pass `--version 6.2` or
+  `--version 6.4` (or set `COMSOL_MCP_VERSION`) to pin one. 6.5+ is opt-in
+  and currently unverified.
 - Python **3.10+** with the engine importable. The runner auto-detects, in order:
   `COMSOL_MCP_REPO` env var / `--mcp-repo`, a sibling `comsol-mcp/` checkout next
   to this skill folder, then an installed `comsol-mcp` package. It always puts
@@ -57,21 +60,28 @@ Preflight first, without touching COMSOL:
 python <skill>/scripts/run_workflow.py --model "<abs>" --home "<dir>" --check
 ```
 
-Chain: open -> describe -> parameters -> solver tweak -> mesh `hauto` one step
-finer + rebuild -> background solve with progress -> evaluate -> export plot
-image -> show in desktop -> clean shutdown. Sensible defaults are safe on any
-model: **no parameter changes unless `--set-param NAME=VALUE` (repeatable)**,
-expression auto-picked from the physics (T / solid.mises / es.normE), plot group
-auto-picked by label. Other flags: `--hauto N|none`, `--no-mesh`,
-`--no-solver-tweak`, `--study std1`, `--dataset dset1`, `--expression`,
-`--plot-hint`, `--timeout`, `--port`, `--reuse-port`, `--no-close`,
-`--mcp-repo`.
+Chain: open -> describe -> optional parameters -> background solve -> evaluate ->
+export plot image -> show in desktop -> save -> clean shutdown. **Defaults keep
+the model's mesh and solver settings unchanged**: no parameter changes unless
+`--set-param NAME=VALUE` (repeatable, and every name must already exist); mesh
+refinement only with `--refine-mesh` or explicit `--hauto N`; tolerance tightening
+only with `--tweak-solver`, and only when the current numeric `stol` is looser
+than `1.0E-4`. Evaluation auto-selects only for HeatTransfer, SolidMechanics or
+Electrostatics; otherwise pass `--expression`. An unknown plot hint is reported
+and skipped instead of silently exporting the first group. Other flags:
+`--version 6.2`, `--hauto N|none`, `--no-mesh`, `--no-solver-tweak`,
+`--study std1`, `--dataset dset1`, `--expression`, `--plot-hint`, `--timeout`,
+`--port`, `--reuse-port`, `--no-close`, `--hold-max`, `--mcp-repo`.
 
 Lock/port guard: `<model>.mph.lock` is deleted only when no COMSOL process is
 live (`--allow-live-lock` to force); the run aborts if the port is already
-listening (`--reuse-port` to attach instead). Never run two workflows against
-the same port at once. On early failure the session is still ended cleanly
-(snapshots cover the work).
+listening (`--reuse-port` borrows it only when its main model label—and reported
+file path—matches the requested `.mph`). Borrowed windows/servers are never
+closed or stopped; only processes launched by this run are managed. Never run
+two workflows against the same port at once. On early failure owned processes
+are cleaned up. A solve timeout exits with code 8 **without** post-processing
+partial or stale results. `--no-close` holds the owned session open until the
+window is closed or `--hold-max` expires, then shuts down cleanly.
 
 ## Transient workflow (time-varying boundary condition)
 
@@ -89,8 +99,13 @@ python <skill>/scripts/run_transient.py --model "<in>.mph" --home "<dir>" `
 It edits model structure (functions/studies/solvers), so it runs through
 `comsol_run_python` and **requires `--allow-code`** (hard rule 6). Defaults
 auto-detect the boundary (a Temperature `T0`, else a HeatFlux convective
-ambient `Text`); override with `--bc-feature`/`--bc-prop`. `--save-as` never
-overwrites and never touches the input file.
+ambient `Text`) in the first component's first `ht` interface; override with
+`--bc-feature`/`--bc-prop`. Existing `--func`/`--study`/solver tags are preserved:
+the run stops before editing on a function/study tag collision and allocates a
+suffix for its solver sequence. Temporary export nodes and CSV names are unique.
+`--save-as` never overwrites and never touches the input file. Verification checks
+a finite multi-step series and that the maximum's direction matches the sign of
+`--delta-k`; printed columns are generic and follow `--expr` (default `T`).
 
 **Like a manual COMSOL run**: while solving, COMSOL's own progress window is
 shown in the desktop (`--stream-progress` keeps the console channel instead);
@@ -156,7 +171,8 @@ when editing by hand):
    so the desktop shows it. Plot group tags/labels come from
    `comsol_describe_model -> results.plot_groups`.
 9. `comsol_end_session(save=False, stop_server=True, close_gui=True)` -
-   snapshots cover the work; a "save changes?" dialog is answered with No.
+   only closes the desktop launched by this session; foreign/borrowed windows
+   stay untouched. Snapshots are fail-closed checkpoints for mutating tool calls.
 
 ## Hard rules (field-tested on 6.2, do not violate)
 
@@ -189,6 +205,11 @@ when editing by hand):
    refuses to start without it).
 7. One desktop per server port. `run_workflow.py` refuses a busy port unless
    `--reuse-port` is passed.
+8. `--shutdown-only --port N` is a recovery command, not a generic port killer:
+   it acts only when the port owner is verified as `comsolmphserver` with that
+   `-port`, and only requests graceful close of verified `comsolmphclient`
+   processes targeting the same port. If a desktop stays open (for example on a
+   save prompt), the server stays running and the command reports incomplete.
 
 ## Troubleshooting
 

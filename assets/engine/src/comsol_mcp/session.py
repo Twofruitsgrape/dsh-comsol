@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -57,7 +58,7 @@ def prepare_client() -> bool:
     if _PREPARED_CLIENT is not None:
         return True
     try:
-        env.pick_installation()
+        selection = env.pick_installation()
     except ComsolMcpError as exc:
         log.warning("No COMSOL installation found, JVM not started up front: %s", exc)
         return False
@@ -65,8 +66,17 @@ def prepare_client() -> bool:
         import mph
 
         started = time.monotonic()
-        _PREPARED_CLIENT = mph.Client(host=None)
-        log.info("COMSOL client prepared in %.1fs (JVM started)", time.monotonic() - started)
+        # MPh otherwise selects the newest installed backend (for example 6.4
+        # here), while our supported default server may be 6.2. The Java client
+        # and server must come from the same release or connect() fails its
+        # version check. COMSOL_ROOT reports "unknown"; let MPh resolve that.
+        selected_version = None if selection.version == "unknown" else selection.version
+        _PREPARED_CLIENT = mph.Client(version=selected_version, host=None)
+        log.info(
+            "COMSOL %s client prepared in %.1fs (JVM started)",
+            getattr(_PREPARED_CLIENT, "version", selected_version or "unknown"),
+            time.monotonic() - started,
+        )
         return True
     except Exception as exc:  # pragma: no cover - environment specific
         log.warning("Could not prepare the COMSOL client up front: %s", exc)
@@ -106,6 +116,11 @@ class Session:
         self.gui_proc: subprocess.Popen | None = None
         self.gui_log: Path | None = None
         self.started_server = False
+        # True only for the desktop client launched by this Session. Attached
+        # or pre-existing COMSOL windows belong to the user and stay untouched.
+        self._owns_gui = False
+        self._gui_baseline: set[int] = set()
+        self._owned_gui_pids: set[int] = set()
         self._log_handles: list[Any] = []
         self._last_snapshot = 0.0
         self._ghost_stop: threading.Event | None = None
@@ -139,8 +154,12 @@ class Session:
             "main_model": self.main.as_dict() if self.main else None,
             "progress_mode": self.progress_mode,
             "server_pid": self._alive(self.server_proc),
-            "gui_pid": self._alive(self.gui_proc),
+            "gui_pid": next(iter(self.gui_pids()), None),
+            "gui_launcher_pid": self._alive(self.gui_proc),
             "gui_processes": self._gui_client_processes(),
+            "foreign_gui_pids": [
+                pid for pid in self._gui_client_processes() if pid not in self.gui_pids()
+            ],
             "home": str(self.home),
         }
 
@@ -168,7 +187,16 @@ class Session:
                 import mph
 
                 log.info("Starting the COMSOL client (JVM) ...")
-                self._client = mph.Client(host=None)
+                selected_version = None
+                selection = self.install
+                if selection is None:
+                    try:
+                        selection = env.pick_installation()
+                    except ComsolMcpError:
+                        selection = None
+                if selection is not None and selection.version != "unknown":
+                    selected_version = selection.version
+                self._client = mph.Client(version=selected_version, host=None)
         return self._client
 
     def _connect(self, port: int) -> None:
@@ -268,12 +296,16 @@ class Session:
         log.info("Opening the COMSOL desktop: %s", " ".join(cmd))
         handle = self.gui_log.open("a", encoding="utf-8")
         self._log_handles.append(handle)
+        self._gui_baseline = set(self._gui_client_processes())
+        self._owned_gui_pids = set()
         self.gui_proc = subprocess.Popen(
             cmd,
             stdout=handle,
             stderr=subprocess.STDOUT,
             cwd=str(self.home),
         )
+        self._owns_gui = True
+        self._owned_gui_pids.add(self.gui_proc.pid)
 
     def _other_client_models(self) -> list[str]:
         """Model tags owned by other clients (in practice: the COMSOL desktop)."""
@@ -396,7 +428,7 @@ class Session:
         )
         return self.main
 
-    def _adopt_main_model(self, preferred: Path | None) -> None:
+    def _adopt_main_model(self, preferred: Path | None, require_match: bool = False) -> None:
         """Pick the model the desktop already has open as our main model."""
         tags = self._other_client_models()
         if not tags:
@@ -412,6 +444,14 @@ class Session:
                         break
                 except Exception:
                     continue
+            if target is None and require_match:
+                raise SessionError(
+                    f"COMSOL on port {self.port} already hosts a different model/session "
+                    f"({', '.join(tags)}); requested file '{preferred.name}' was not opened.",
+                    hint="Use another --port for a fresh server. --reuse-port is for a matching "
+                         "model already open on that port; the existing desktop was left "
+                         "untouched.",
+                )
         target = target or tags[0]
         self._attach_main(target, owner="gui")
 
@@ -435,6 +475,20 @@ class Session:
             return self.status()
 
         self.install = env.pick_installation(version)
+        client = self._ensure_client_object()
+        prepared_version = getattr(client, "version", None)
+        if (
+            prepared_version
+            and self.install.version != "unknown"
+            and str(prepared_version) != self.install.version
+        ):
+            raise SessionError(
+                f"MPh client is prepared for COMSOL {prepared_version}, but "
+                f"server version {self.install.version} was requested.",
+                hint="Set COMSOL_MCP_VERSION to the desired release before the MCP "
+                     "server starts (the runners do this for --version), so the "
+                     "client JVM and server are launched from the same release.",
+            )
         if env.port_open(port):
             log.info("Reusing the COMSOL server already listening on port %s", port)
         else:
@@ -453,8 +507,15 @@ class Session:
         if gui:
             if self._other_client_models():
                 # A desktop is already attached (leftover session, or the user
-                # started one). Adopt its model instead of opening a second GUI.
-                self._adopt_main_model(model)
+                # started one). With a requested file, only adopt an exact
+                # label match; never silently operate on a different model.
+                if model is None:
+                    raise SessionError(
+                        f"COMSOL on port {port} already has a desktop session open.",
+                        hint="Use comsol_attach_session to borrow that session explicitly, or "
+                             "choose another port for a fresh desktop.",
+                    )
+                self._adopt_main_model(model, require_match=True)
             else:
                 self._launch_gui(model)
                 tag = self._wait_for_gui_model(model)
@@ -466,7 +527,7 @@ class Session:
 
         self._wait_for_model_ready()
         self.set_progress_mode(os.environ.get("COMSOL_MCP_PROGRESS", "stream"))
-        if gui:
+        if gui and self._owns_gui:
             self._start_ghost_sweeper()
         return self.status()
 
@@ -485,7 +546,7 @@ class Session:
             self._attach_main(self._wait_for_gui_model(None), owner="gui")
         self._wait_for_model_ready()
         self.set_progress_mode(os.environ.get("COMSOL_MCP_PROGRESS", "stream"))
-        if gui:
+        if gui and self._owns_gui:
             self._start_ghost_sweeper()
         return self.status()
 
@@ -588,22 +649,34 @@ class Session:
         model = self.main_model()
         return self.snapshots.snapshot(model, label or (self.main.label if self.main else None))
 
-    def autosnapshot(self, label: str, min_interval: float = 60.0) -> Path | None:
-        """Snapshot before a write operation, throttled so edit bursts don't spam files.
+    def autosnapshot(self, label: str, min_interval: float | None = None) -> Path | None:
+        """Checkpoint before a write; fail closed if the checkpoint fails.
 
-        Disable with COMSOL_MCP_AUTOSNAPSHOT=0 (for very large models).
+        Disable only explicitly with COMSOL_MCP_AUTOSNAPSHOT=0. Throttling is
+        opt-in through COMSOL_MCP_AUTOSNAPSHOT_MIN_INTERVAL (seconds); the
+        default is an independent snapshot for every mutating tool call.
         """
         disabled = os.environ.get("COMSOL_MCP_AUTOSNAPSHOT", "1").strip().lower()
         if disabled in ("0", "false", "no", "off"):
             return None
+        if min_interval is None:
+            try:
+                min_interval = float(
+                    os.environ.get("COMSOL_MCP_AUTOSNAPSHOT_MIN_INTERVAL", "0")
+                )
+            except ValueError:
+                min_interval = 0.0
         now = time.monotonic()
         if now - self._last_snapshot < min_interval:
             return None
         try:
             path = self.snapshot(label)
         except Exception as exc:
-            log.warning("Automatic snapshot failed: %s", exc)
-            return None
+            raise ComsolMcpError(
+                f"Automatic snapshot failed before '{label}'; the model change was not applied.",
+                hint="Free disk space/check <home>/history permissions, or explicitly set "
+                     "COMSOL_MCP_AUTOSNAPSHOT=0 to opt out for this run.",
+            ) from exc
         self._last_snapshot = now
         self.snapshots.prune(keep=60)
         return path
@@ -631,14 +704,40 @@ class Session:
     # ------------------------------------------------------------------- ending
 
     def gui_pids(self) -> list[int]:
-        """Process ids of COMSOL desktop clients: ours first, then any others."""
-        pids: list[int] = []
+        """Only the desktop client launched by this Session, never foreign ones."""
+        if not self._owns_gui:
+            return []
+        current = set(self._gui_client_processes())
         if self.gui_proc is not None and self.gui_proc.poll() is None:
-            pids.append(self.gui_proc.pid)
-        for pid in self._gui_client_processes():
-            if pid not in pids:
-                pids.append(pid)
-        return pids
+            self._owned_gui_pids.add(self.gui_proc.pid)
+        # COMSOL 6.4's comsolmphclient launcher exits and re-launches the
+        # visible desktop as ComsolUI.exe. Discover only newly appeared UI
+        # processes whose command line targets this session's server port.
+        for pid in sorted(current - self._gui_baseline - self._owned_gui_pids):
+            command = self._process_command_line(pid)
+            if command and re.search(rf"(?:^|\s)[-/]port\s+{self.port}(?=\s|$)",
+                                     command, flags=re.IGNORECASE):
+                self._owned_gui_pids.add(pid)
+                log.info("Tracking session desktop UI process %s (port %s)", pid, self.port)
+        return sorted(current & self._owned_gui_pids)
+
+    @staticmethod
+    def _process_command_line(pid: int) -> str | None:
+        if not env.IS_WINDOWS:
+            return None
+        script = (
+            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}')"
+            ".CommandLine"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return result.stdout.strip() or None
+        except Exception:
+            return None
 
     # ------------------------------------------------------- ghost sweeper
 
@@ -681,6 +780,8 @@ class Session:
 
     def focus_desktop(self) -> dict:
         """Bring the COMSOL desktop window to the front (best effort)."""
+        if not self._owns_gui:
+            return {"focused": False, "note": "No desktop window was launched by this session."}
         report = desktop.focus(self.gui_pids())
         progress_log = (self.progress.path
                         if self.progress is not None else None)
@@ -693,9 +794,19 @@ class Session:
 
     def close_desktop(self, dismiss_save_dialog: bool = True) -> dict:
         """Close the COMSOL desktop window gracefully (handles a save dialog)."""
+        if not self._owns_gui:
+            return {
+                "pids": [],
+                "closed": [],
+                "still_open": [],
+                "dialogs_dismissed": [],
+                "notes": ["Desktop was not launched by this session; left untouched."],
+            }
         report = desktop.close(self.gui_pids(), dismiss_save_dialog=dismiss_save_dialog)
         if report.get("closed"):
             self.gui_proc = None
+            self._owns_gui = False
+            self._owned_gui_pids.clear()
         return report
 
     def create_model(self, name: str | None = None) -> MainModel:
@@ -718,12 +829,13 @@ class Session:
             close_gui: bool = False) -> dict:
         report: dict[str, Any] = {"snapshot": None, "server_stopped": False, "notes": []}
         self._stop_ghost_sweeper()
-        # Order matters (all verified live):
-        # 1. disconnect while the server is idle - once the desktop window
-        #    starts closing it holds the server, and our disconnect can then
-        #    block past any timeout;
-        # 2. close the desktop window, so no stale <model>.mph.lock survives;
-        # 3. only then stop the server. Killing it while the JVM client is
+        # Order matters (verified live on COMSOL 6.2):
+        # 1. optional snapshot;
+        # 2. disconnect the API client while the server is idle. Closing the
+        #    GUI first can leave it on a "server busy" waiter if COMSOL still
+        #    has background work attached to our API client;
+        # 3. close our desktop, using WM_CLOSE + answering its save prompt;
+        # 4. only then stop the server. Killing it while the JVM client is
         #    still attached crashes the JVM (and this MCP process with it).
         if self.connected:
             if save and self.main is not None:
@@ -740,22 +852,24 @@ class Session:
         # over and over), and answering them is not reliable. If the graceful
         # close did not finish, keep the server alive and hand the window back
         # to the user to close from its UI.
-        desktop_still_open = bool(report.get("desktop", {}).get("still_open")) \
-            if close_gui else bool(self._gui_client_processes())
         if self.connected and stop_server:
             report["notes"].append(
                 "Could not disconnect in time; the server was left running to "
                 "avoid crashing the JVM client. Stop it manually."
             )
         if stop_server and self.started_server and self.server_proc is not None:
-            if desktop_still_open:
+            # Be conservative: never stop a server while any desktop client
+            # is still alive (including a foreign window that attached to the
+            # server we launched). Only our own client is ever closed here.
+            remaining_desktops = self._gui_client_processes()
+            if remaining_desktops:
                 report["server_stopped"] = False
                 report["notes"].append(
                     "The server was left running because the COMSOL desktop "
-                    "window did not close: stopping it now would orphan the "
-                    "window and trigger a flood of 'connection lost / save "
-                    "changes' dialogs. Close the COMSOL window from its UI, "
-                    "then the server can be stopped."
+                    "client process(es) "
+                    f"{remaining_desktops} remain open: stopping it now could orphan a "
+                    "window or disrupt another session. Foreign windows are left "
+                    "untouched; close this run's window from its UI to finish cleanup."
                 )
             elif self.server_proc.poll() is None:
                 self.server_proc.terminate()
@@ -768,12 +882,25 @@ class Session:
             else:
                 report["server_stopped"] = True
                 self.started_server = False
+        # Direct MCP callers do not have the runners' post-shutdown lock
+        # sweep. Once our own server is stopped and no desktop client remains,
+        # remove only the lock belonging to the main model we opened.
+        if report.get("server_stopped") and self.main is not None and self.main.path:
+            lock = Path(str(self.main.path) + ".lock")
+            if lock.is_file() and not self._gui_client_processes():
+                try:
+                    lock.unlink()
+                    report["lock_removed"] = str(lock)
+                except OSError as exc:
+                    report["notes"].append(f"Could not remove orphan lock {lock}: {exc}")
         for handle in self._log_handles:
             try:
                 handle.close()
             except Exception:
                 pass
         self._log_handles.clear()
+        if self._owns_gui and not self.gui_pids():
+            self._owns_gui = False
         if self._gui_client_processes():
             report["notes"].append(
                 "A COMSOL desktop client window is still open. Close it from the COMSOL UI when "
@@ -790,21 +917,24 @@ class Session:
         try:
             if env.IS_WINDOWS:
                 out = subprocess.run(
-                    ["tasklist", "/FI", "IMAGENAME eq comsolmphclient.exe", "/FO", "CSV", "/NH"],
+                    ["tasklist", "/FO", "CSV", "/NH"],
                     capture_output=True, text=True, timeout=15,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 ).stdout
                 pids: list[int] = []
                 for line in out.splitlines():
                     parts = [p.strip('"') for p in line.split('","')]
-                    if len(parts) >= 2 and parts[0].lower().startswith("comsolmphclient"):
+                    if len(parts) >= 2 and parts[0].lower() in (
+                        "comsolmphclient.exe", "comsolui.exe"
+                    ):
                         try:
                             pids.append(int(parts[1]))
                         except ValueError:
                             continue
                 return pids
             out = subprocess.run(
-                ["pgrep", "-f", "comsolmphclient"], capture_output=True, text=True, timeout=15
+                ["pgrep", "-f", "comsolmphclient|ComsolUI"],
+                capture_output=True, text=True, timeout=15,
             ).stdout
             return [int(line) for line in out.split() if line.strip().isdigit()]
         except Exception:

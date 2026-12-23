@@ -259,6 +259,21 @@ def test_plot_group_tags_ignores_other_result_nodes():
     assert model_access.plot_group_tags(model) == ["pg1", "pg2"]
 
 
+def test_plot_group_tags_surfaces_transient_busy_instead_of_returning_empty():
+    class BusyResults:
+        @staticmethod
+        def tags():
+            raise RuntimeError("Server is in use by another client")
+
+    class BusyModel:
+        @staticmethod
+        def result():
+            return BusyResults()
+
+    with pytest.raises(NodeError, match="Server is in use by another client"):
+        model_access.plot_group_tags(BusyModel())
+
+
 def test_mesh_statistics_guarded():
     class Stat:
         @staticmethod

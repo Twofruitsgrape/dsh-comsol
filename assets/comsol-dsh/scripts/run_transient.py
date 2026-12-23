@@ -29,16 +29,20 @@ Field-tested traps this script already handles (COMSOL 6.2, Chinese desktop):
     optional because study.run() auto-builds the sequence.
 
 Exit codes: 0 ok, 2 start failed, 3 solve failed/timeout, 4 bad args/edit/save,
-5 port busy, 6 engine contract, 7 unexpected, 8 solve finished but verify failed.
+5 port/model/session conflict, 6 engine contract, 7 unexpected,
+8 solve finished but time-series direction/verification failed.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import math
 import os
+import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -81,20 +85,12 @@ import json
 m = model.java
 log = {{}}
 FN = {func_name!r}
-if FN in [str(t) for t in m.func().tags()]:
-    m.func().remove(FN)
-f = m.func().create(FN, "Analytic")
-f.set("expr", {expr!r})
 ST = {study_tag!r}
+if FN in [str(t) for t in m.func().tags()]:
+    raise RuntimeError("function tag '" + FN + "' already exists; choose a new --func")
 if ST in [str(t) for t in m.study().tags()]:
-    m.study().remove(ST)
-std = m.study().create(ST)
-try:
-    step = std.create({step_tag!r}, "Transient")
-except Exception:
-    step = std.create({step_tag!r}, "Time")
-step.set("tlist", {tlist!r})
-# rewire the boundary condition
+    raise RuntimeError("study tag '" + ST + "' already exists; choose a new --study")
+# Resolve and validate the boundary BEFORE creating any model nodes.
 comp = m.component("comp1")
 target = {bc_feature!r}
 prop = {bc_prop!r}
@@ -119,7 +115,33 @@ if not target:
 if not target:
     raise RuntimeError("no rewirable temperature boundary found")
 old = str(comp.physics("ht").feature(target).getString(prop))
-comp.physics("ht").feature(target).set(prop, FN + "(t)")
+created_f = False
+created_st = False
+try:
+    f = m.func().create(FN, "Analytic")
+    created_f = True
+    f.set("expr", {expr!r})
+    std = m.study().create(ST)
+    created_st = True
+    try:
+        step = std.create({step_tag!r}, "Transient")
+    except Exception:
+        step = std.create({step_tag!r}, "Time")
+    step.set("tlist", {tlist!r})
+    comp.physics("ht").feature(target).set(prop, FN + "(t)")
+except Exception:
+    # Roll back only nodes created by this call; never remove pre-existing ones.
+    if created_st:
+        try:
+            m.study().remove(ST)
+        except Exception:
+            pass
+    if created_f:
+        try:
+            m.func().remove(FN)
+        except Exception:
+            pass
+    raise
 log["bc"] = {{"feature": str(target), "property": prop,
               "old": old, "new": FN + "(t)"}}
 log["study"] = ST
@@ -134,19 +156,6 @@ import json
 m = model.java
 info = {{}}
 ST = {study_tag!r}
-# drop any empty-shell solution left by a previous failed attempt
-for s in [str(t) for t in m.sol().tags()]:
-    ft = m.sol(s)
-    try:
-        has = len([str(x) for x in ft.feature().tags()]) > 0
-    except Exception:
-        has = True
-    if not has:
-        try:
-            m.sol().remove(s)
-            info["dropped_empty"] = s
-        except Exception:
-            pass
 # Pre-build the solver sequence so time-solver tolerances can be set. If any
 # step of this fails, ROLL BACK the half-built solution: an orphan shell
 # strands a junk solN/dsetN in the saved model, and study.run() auto-builds
@@ -154,8 +163,14 @@ for s in [str(t) for t in m.sol().tags()]:
 sol = None
 try:
     tag = "sol_" + ST
-    if tag in [str(t) for t in m.sol().tags()]:
-        m.sol().remove(tag)
+    existing = [str(t) for t in m.sol().tags()]
+    if tag in existing:
+        base_tag = tag + "_ai"
+        tag = base_tag
+        suffix = 1
+        while tag in existing:
+            tag = base_tag + "_" + str(suffix)
+            suffix += 1
     m.sol().create(tag)
     sol = m.sol(tag)
     sol.study(ST)
@@ -235,16 +250,26 @@ groups = ma.plot_group_tags(m)
 out["plot_groups"] = groups
 pick = None
 hint = {plot_hint!r}
-for g in groups:
-    if hint and g == hint:
-        pick = g; break
-    try:
-        lbl = str(m.result(g).label())
-    except Exception:
-        lbl = ""
-    if any(k in lbl for k in ("emperature", "温度")):
-        pick = g; break
-pick = pick or (groups[0] if groups else None)
+if hint:
+    for g in groups:
+        if g == hint:
+            pick = g; break
+    if pick is None:
+        for g in groups:
+            try:
+                lbl = str(m.result(g).label()).lower()
+            except Exception:
+                lbl = ""
+            if hint.lower() in lbl:
+                pick = g; break
+else:
+    for g in groups:
+        try:
+            lbl = str(m.result(g).label())
+        except Exception:
+            lbl = ""
+        if any(k in lbl for k in ("emperature", "温度")):
+            pick = g; break
 if pick and tds:
     try:
         pg = m.result(pick)
@@ -253,6 +278,10 @@ if pick and tds:
         out["shown"] = {{"group": pick, "dataset": tds}}
     except Exception as e:
         out["show_err"] = str(e)[:160]
+elif not pick:
+    out["show_err"] = "no matching plot group; pass --plot-hint TAG"
+else:
+    out["show_err"] = "no transient dataset found for this study"
 print("SHOW:" + json.dumps(out))
 '''
 
@@ -265,9 +294,8 @@ m = model.java
 out = {{}}
 r = m.result()
 ST = {study_tag!r}
-# map each solution tag to the study it is attached to, then pick the dataset
-# whose solution belongs to the transient study. Deterministic: survives an
-# empty-shell solN left by a failed attempt and does not assume tag order.
+# Map each solution tag to its study and pick a dataset owned by the new
+# transient solution; existing solution nodes are never modified.
 sol_study = {{}}
 for s in [str(t) for t in m.sol().tags()]:
     node = m.sol(s)
@@ -295,18 +323,17 @@ for tag, sol in ds.items():
     if sol_study.get(sol) == ST:
         chosen = tag
         break
-# fall back: any dataset on a solution that is neither empty nor the steady one
-if chosen is None:
-    nonempty = [s for s, st in sol_study.items()
-                if st == ST and s in ds.values()]
-    chosen = next((k for k, v in ds.items() if v in nonempty), None)
 out["t_dataset"] = chosen
 out["t_solution"] = ds.get(chosen)
 if chosen:
     ex = r.export()
-    if "vdtrans" in [str(x) for x in ex.tags()]:
-        ex.remove("vdtrans")
-    node = ex.create("vdtrans", "Data")
+    existing_exports = [str(x) for x in ex.tags()]
+    temp_tag = "vdtrans_ai"
+    suffix = 1
+    while temp_tag in existing_exports:
+        temp_tag = "vdtrans_ai_" + str(suffix)
+        suffix += 1
+    node = ex.create(temp_tag, "Data")
     node.set("data", chosen)
     node.set("expr", [{expr!r}])
     node.set("filename", {csv_path!r})
@@ -315,7 +342,7 @@ if chosen:
     except Exception as e:
         out["csv_err"] = str(e)[:140]
     try:
-        ex.remove("vdtrans")
+        ex.remove(temp_tag)
     except Exception:
         pass
 print("VERIFY:" + json.dumps(out))
@@ -344,7 +371,28 @@ def reshape_timeseries(csv_path):
     rows = [r[:ncols] for r in rows]
     tmax = [max(r[k] for r in rows) for k in range(ncols)]
     tmin = [min(r[k] for r in rows) for k in range(ncols)]
-    return {"nodes": len(rows), "steps": ncols, "maxT": tmax, "minT": tmin}
+    return {"nodes": len(rows), "steps": ncols, "max": tmax, "min": tmin}
+
+
+def verify_series(series, delta_k):
+    """Check a finite, multi-step series and its response direction."""
+    if not series or series.get("steps", 0) < 2 or not series.get("nodes"):
+        return False, "fewer than two time columns or no nodes"
+    maxima = series["max"]
+    minima = series["min"]
+    if not all(math.isfinite(value) for value in maxima + minima):
+        return False, "non-finite values in series"
+    try:
+        delta = float(delta_k)
+    except (TypeError, ValueError):
+        return False, f"cannot determine expected direction from delta-k={delta_k!r}"
+    change = maxima[-1] - maxima[0]
+    tolerance = 1e-12
+    if delta > 0 and change <= tolerance:
+        return False, f"expected a rise, observed max change {change:+.6g}"
+    if delta < 0 and change >= -tolerance:
+        return False, f"expected a fall, observed max change {change:+.6g}"
+    return True, f"finite {series['steps']}-step series, max change {change:+.6g}"
 
 
 async def amain(args):
@@ -363,14 +411,26 @@ async def amain(args):
     if not model.exists():
         print(f"ABORT: model not found: {model}", flush=True)
         return 4
+    try:
+        base = float(args.base_k)
+        delta = float(args.delta_k)
+        tau = float(args.tau_s)
+        if not all(math.isfinite(value) for value in (base, delta, tau)) or tau <= 0:
+            raise ValueError
+    except ValueError:
+        print("ABORT: --base-k, --delta-k and --tau-s must be finite numeric "
+              "values, with --tau-s > 0.", flush=True)
+        return 4
     if out.exists():
         print(f"ABORT: refusing to overwrite {out} (pass a new path).",
               flush=True)
         return 4
     rw.handle_lock(model, force=args.allow_live_lock)
-    if rw.port_busy(args.port) and not args.reuse_port:
+    busy = rw.port_busy(args.port)
+    if busy and not args.reuse_port:
         print(f"ABORT: port {args.port} busy.", flush=True)
         return 5
+    args._reuse_active = bool(busy and args.reuse_port)
 
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
@@ -378,6 +438,8 @@ async def amain(args):
     env["COMSOL_MCP_HOME"] = str(home)
     env["COMSOL_MCP_LOG"] = "INFO"
     env["COMSOL_MCP_ALLOW_CODE"] = "1"
+    if getattr(args, "version", None):
+        env["COMSOL_MCP_VERSION"] = str(args.version)
     params = StdioServerParameters(command=sys.executable,
                                    args=["-m", "comsol_mcp"],
                                    env=env, cwd=str(repo))
@@ -401,9 +463,15 @@ async def drive(s, args, model, out, home):
     code = 7
     try:
         print("\n---- 1. open model ----", flush=True)
-        err, _ = await rw.call(s, "comsol_start_session",
-                               {"model_path": str(model), "port": args.port},
-                               show=200)
+        reusing = bool(getattr(args, "_reuse_active", False))
+        if reusing:
+            err, txt = await rw.call(s, "comsol_attach_session",
+                                     {"port": args.port, "gui": False}, show=200)
+        else:
+            start_args = {"model_path": str(model), "port": args.port}
+            if getattr(args, "version", None):
+                start_args["version"] = args.version
+            err, txt = await rw.call(s, "comsol_start_session", start_args, show=200)
         if err:
             print("ABORT: could not open the model. Check COMSOL dialogs / "
                   ".mph.lock (a lock held by YOUR open COMSOL window means the "
@@ -412,8 +480,20 @@ async def drive(s, args, model, out, home):
             # tear them down so a failed open leaves no orphan processes.
             await rw.cleanup(s, "ending session after failed open")
             return 2
+        if reusing:
+            attached = (rw.parse_result(txt) or {}).get("main_model") or {}
+            if attached.get("label") != model.name:
+                print(f"ABORT: --reuse-port points to model "
+                      f"{attached.get('label')!r}, not requested {model.name!r}. "
+                      "The borrowed session was left untouched.", flush=True)
+                return 5
         started = True
-        await rw.call(s, "comsol_describe_model", show=0)
+        err, desc_text = await rw.call(s, "comsol_describe_model", show=0)
+        desc = rw.parse_result(desc_text) or {}
+        if reusing and not rw._same_model_path((desc.get("model") or {}).get("file"), model):
+            print("ABORT: --reuse-port resolved to a different file with the same "
+                  "name. The borrowed session was left untouched.", flush=True)
+            return 5
 
         print("\n---- 2. snapshot ----", flush=True)
         await rw.call(s, "comsol_snapshot", {"label": "before-transient"},
@@ -441,8 +521,11 @@ async def drive(s, args, model, out, home):
                                                       args.rtol, args.initstep,
                                                       args.maxstep)},
                                  show=500)
-        print("  solver:", json.dumps(marker(txt, "SOLVER:"),
-                                      ensure_ascii=False), flush=True)
+        sinfo = marker(txt, "SOLVER:")
+        if err or not sinfo:
+            print("ABORT: solver setup failed.", flush=True)
+            return 4
+        print("  solver:", json.dumps(sinfo, ensure_ascii=False), flush=True)
 
         if not args.no_mesh:
             print("\n---- 5. mesh rebuild ----", flush=True)
@@ -489,7 +572,10 @@ async def drive(s, args, model, out, home):
         if not args.stream_progress:
             await rw.call(s, "comsol_set_progress_mode", {"mode": "stream"},
                           show=200)
-        csv_path = home / "exports" / "T_timeseries.csv"
+        safe_expr = re.sub(r"[^A-Za-z0-9_.-]+", "-", args.expr).strip("-") or "value"
+        csv_path = (home / "exports" /
+                    f"{safe_expr}-timeseries-{time.strftime('%Y%m%d-%H%M%S')}-"
+                    f"{uuid.uuid4().hex[:8]}.csv")
         csv_path.parent.mkdir(parents=True, exist_ok=True)
         err, txt = await rw.call(s, "comsol_run_python",
                                  {"code": verify_code(args.study, args.expr,
@@ -504,32 +590,24 @@ async def drive(s, args, model, out, home):
         if vinfo.get("csv_ok") and csv_path.exists():
             series = reshape_timeseries(str(csv_path))
             if series:
-                verified = True
-                mx, mn = series["maxT"], series["minT"]
+                verified, check_message = verify_series(series, args.delta_k)
+                mx, mn = series["max"], series["min"]
                 print(f"  {series['nodes']} nodes x {series['steps']} steps",
                       flush=True)
-                print("     t(s)   maxT(K)   minT(K)", flush=True)
+                print(f"  series file: {csv_path}", flush=True)
+                print(f"   step    max({args.expr})    min({args.expr})", flush=True)
                 for k in list(range(0, series["steps"], 10)) \
                         + [series["steps"] - 1]:
-                    print(f"    {k:4d}   {mx[k]:7.2f}   {mn[k]:7.2f}",
+                    print(f"  {k:5d}   {mx[k]:12.6g}   {mn[k]:12.6g}",
                           flush=True)
-                print(f"  rise: maxT {mx[0]:.2f}K -> {mx[-1]:.2f}K "
-                      f"(+{mx[-1]-mx[0]:.2f}K)", flush=True)
+                print(f"  check: {'PASS' if verified else 'FAIL'} - {check_message}",
+                      flush=True)
+            else:
+                print("  check: FAIL - CSV contained no parseable series", flush=True)
         else:
-            print("  (no CSV; verification limited to solve success)",
-                  flush=True)
+            print("  check: FAIL - data export produced no usable CSV", flush=True)
 
-        print("\n---- 8. save solved model ----", flush=True)
-        err, txt = await rw.call(s, "comsol_save_model", {"path": str(out)},
-                                 show=300)
-        if err:
-            print("ABORT: save failed.", flush=True)
-            return 4
-        print("  saved ->", (rw.parse_result(txt) or {}).get("saved_to"),
-              flush=True)
-        code = 0 if verified else 8
-
-        print("\n---- 9. load results into the desktop ----", flush=True)
+        print("\n---- 8. load results into the desktop ----", flush=True)
         err, txt = await rw.call(s, "comsol_run_python",
                                  {"code": show_code(args.study, args.plot_hint)},
                                  show=400)
@@ -539,9 +617,28 @@ async def drive(s, args, model, out, home):
                   "(time-dependent) - the COMSOL window renders it", flush=True)
         elif sh.get("show_err"):
             print(f"  could not re-point the plot: {sh['show_err']}", flush=True)
-        await rw.call(s, "comsol_focus_desktop", show=200)
+        await rw.call(s, "comsol_focus_desktop", show=0)
 
-        if args.close:
+        print("\n---- 9. save solved model ----", flush=True)
+        err, txt = await rw.call(s, "comsol_save_model", {"path": str(out)},
+                                 show=300)
+        if err:
+            print("ABORT: save failed.", flush=True)
+            return 4
+        print("  saved ->", (rw.parse_result(txt) or {}).get("saved_to"),
+              flush=True)
+        code = 0 if verified else 8
+
+        if reusing:
+            print("\n---- 10. detach borrowed session ----", flush=True)
+            await rw.call(s, "comsol_end_session",
+                          {"save": False, "stop_server": False,
+                           "close_gui": False},
+                          show=800)
+            started = False
+            print("borrowed session detached; its existing desktop/server were left open",
+                  flush=True)
+        elif args.close:
             print("\n---- 10. clean shutdown ----", flush=True)
             await rw.call(s, "comsol_end_session",
                           {"save": False, "stop_server": True,
@@ -620,64 +717,188 @@ def _port_owner_pid(port: int) -> int | None:
     return None
 
 
+def _windows_process_info(pid: int) -> dict | None:
+    """Name/path/command line for one PID (read-only, Windows)."""
+    if os.name != "nt":
+        return None
+    import subprocess
+
+    script = (
+        f"Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' "
+        "| Select-Object Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=20,
+        ).stdout.strip()
+        value = json.loads(out, strict=False) if out else None
+        return value if isinstance(value, dict) else None
+    except Exception:
+        return None
+
+
+def _has_port_flag(command: str | None, port: int) -> bool:
+    return bool(re.search(rf"(?:^|\s)[-/]port\s+{int(port)}(?=\s|$)",
+                          str(command or ""), flags=re.IGNORECASE))
+
+
+def _verified_server_pid(port: int) -> int | None:
+    """Return the port owner only when it is a COMSOL server bound to `port`."""
+    pid = _port_owner_pid(port)
+    if pid is None:
+        return None
+    info = _windows_process_info(pid)
+    name = str((info or {}).get("Name") or "").lower()
+    if not name.startswith("comsolmphserver") or not _has_port_flag(
+            (info or {}).get("CommandLine"), port):
+        print(f"ABORT: port {port} belongs to pid {pid}, which is not a verified "
+              "COMSOL server for that port. No process was stopped.", flush=True)
+        return None
+    return pid
+
+
+def _verified_port_desktops(port: int) -> list[int]:
+    """COMSOL desktop client processes whose command line targets `port`."""
+    if os.name != "nt":
+        return []
+    import subprocess
+
+    script = (
+        "Get-CimInstance Win32_Process -Filter "
+        "\"(Name LIKE 'comsolmphclient%' OR Name LIKE 'ComsolUI%')\" "
+        "| Select-Object ProcessId,Name,ExecutablePath,CommandLine "
+        "| ConvertTo-Json -Compress -Depth 2"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=20,
+        ).stdout.strip()
+        if not out:
+            return []
+        rows = json.loads(out, strict=False)
+        if isinstance(rows, dict):
+            rows = [rows]
+        pids = []
+        for row in rows:
+            name = str(row.get("Name") or "").lower()
+            if name in ("comsolmphclient.exe", "comsolui.exe") and _has_port_flag(
+                    row.get("CommandLine"), port):
+                try:
+                    pids.append(int(row["ProcessId"]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return sorted(set(pids))
+    except Exception:
+        return []
+
+
+def _open_path_from_command(command: str | None) -> str | None:
+    match = re.search(r'\s-open\s+(?:"([^"]+)"|(\S+))', str(command or ""),
+                      flags=re.IGNORECASE)
+    if not match:
+        return None
+    return match.group(1) or match.group(2)
+
+
+def _verified_port_models(port: int) -> list[str]:
+    """Model paths passed via -open to verified desktops bound to `port`."""
+    if os.name != "nt":
+        return []
+    import subprocess
+
+    script = (
+        "Get-CimInstance Win32_Process -Filter "
+        "\"(Name LIKE 'comsolmphclient%' OR Name LIKE 'ComsolUI%')\" "
+        "| Select-Object ProcessId,Name,ExecutablePath,CommandLine "
+        "| ConvertTo-Json -Compress -Depth 2"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=20,
+        ).stdout.strip()
+        rows = json.loads(out, strict=False) if out else []
+        if isinstance(rows, dict):
+            rows = [rows]
+        paths = []
+        for row in rows:
+            name = str(row.get("Name") or "").lower()
+            if name in ("comsolmphclient.exe", "comsolui.exe") and _has_port_flag(
+                    row.get("CommandLine"), port):
+                path = _open_path_from_command(row.get("CommandLine"))
+                if path:
+                    paths.append(path)
+        return list(dict.fromkeys(paths))
+    except Exception:
+        return []
+
+
 def shutdown_only(port: int) -> int:
     """Close a session left open by a previous keep-open run.
 
-    Attaches to the server on `port`, closes the COMSOL desktop gracefully
-    (save dialog answered No; snapshots cover the work), then stops the
-    headless server process by its exact port-owner PID and sweeps locks.
-    Never force-kills a desktop window - only the server, after it has no
-    clients left.
+    Only acts on a port owner verified as comsolmphserver with `-port N` and
+    desktop clients verified as comsolmphclient targeting that port. Desktops
+    receive a graceful close request with no automatic "save? no" answer; if
+    one remains open, the server is left running. No unrelated PID is touched.
     """
-    print(f"--shutdown-only: attaching to port {port}", flush=True)
+    print(f"--shutdown-only: checking COMSOL ownership of port {port}", flush=True)
     if not rw.port_busy(port):
         print("nothing is listening; already down.", flush=True)
         return 0
-    env = dict(os.environ)
-    env["COMSOL_MCP_LOG"] = "WARNING"
-    repo = rw.resolve_repo()
-    if repo:
-        env["PYTHONPATH"] = str(repo / "src")
-    params = StdioServerParameters(command=sys.executable,
-                                   args=["-m", "comsol_mcp"], env=env,
-                                   cwd=str(repo) if repo else None)
+    server_pid = _verified_server_pid(port)
+    if server_pid is None:
+        return 1
 
-    async def run():
-        with open(os.devnull, "w") as errlog:
-            async with stdio_client(params, errlog=errlog) as (rd, wr):
-                async with ClientSession(rd, wr) as s:
-                    await s.initialize()
-                    await rw.call(s, "comsol_attach_session",
-                                  {"port": port, "gui": False}, show=300)
-                    err, txt = await rw.call(
-                        s, "comsol_end_session",
-                        {"save": False, "stop_server": False,
-                         "close_gui": True}, show=900)
-        return err
+    desktops = _verified_port_desktops(port)
+    model_paths = _verified_port_models(port)
+    if desktops:
+        repo = rw.resolve_repo()
+        if repo is None:
+            print("ABORT: engine source unavailable; desktop state was not touched.",
+                  flush=True)
+            return 1
+        repo_src = str(repo / "src")
+        if repo_src not in sys.path:
+            sys.path.insert(0, repo_src)
+        from comsol_mcp import desktop as engine_desktop
+        report = engine_desktop.close(desktops, dismiss_save_dialog=False, timeout=20.0)
+        if report.get("still_open"):
+            print(f"ABORT: desktop client(s) {report['still_open']} remain open "
+                  "(possibly a save prompt). The server was left running.", flush=True)
+            return 1
 
-    try:
-        end_err = asyncio.run(run())
-    except Exception as exc:
-        print(f"attach/end failed: {exc}", flush=True)
-        end_err = True
-    # the desktop is gone (or was never ours); stop the orphaned server by pid
     import subprocess
 
-    pid = _port_owner_pid(port)
-    if pid:
+    # Re-check identity immediately before the only force-stop operation.
+    pid = _verified_server_pid(port)
+    if pid is not None:
         out = subprocess.run(["taskkill", "/PID", str(pid), "/F"],
                              capture_output=True, text=True,
                              timeout=30).stdout.strip()
         print(f"server pid {pid}: {out.splitlines()[-1] if out else 'killed'}",
               flush=True)
     for _ in range(10):
-        if not rw.comsol_processes():
+        if not rw.port_busy(port):
             break
         time.sleep(1.0)
-    print("shutdown complete" if not rw.comsol_processes()
-          else "some COMSOL processes remain (a window may need your click)",
-          flush=True)
-    return 0 if (not end_err and not rw.comsol_processes()) else 1
+    remaining = _verified_port_desktops(port)
+    clean = not rw.port_busy(port)
+    if clean and model_paths and not rw.comsol_processes():
+        for model_path in model_paths:
+            lock = Path(model_path + ".lock")
+            if lock.is_file():
+                try:
+                    lock.unlink()
+                    print(f"removed orphan lock {lock}", flush=True)
+                except OSError as exc:
+                    print(f"could not remove orphan lock {lock}: {exc}", flush=True)
+                    clean = False
+    print("shutdown complete" if clean
+          else f"recovery incomplete (server_listening={rw.port_busy(port)}, "
+               f"desktops={remaining})", flush=True)
+    return 0 if clean else 1
 
 
 def main():
@@ -695,6 +916,9 @@ def main():
                    help="output path for the solved transient model (no overwrite)")
     p.add_argument("--allow-code", action="store_true",
                    help="required: transient editing uses comsol_run_python")
+    p.add_argument("--version", default=None,
+                   help="COMSOL release (e.g. 6.2); env COMSOL_MCP_VERSION; "
+                        "default: newest installed release in 6.0-6.4")
     p.add_argument("--func", default="Tbc", help="Analytic function tag")
     p.add_argument("--base-k", default="293.15", help="start temperature [K]")
     p.add_argument("--delta-k", default="60",
@@ -732,9 +956,9 @@ def main():
     p.add_argument("--allow-live-lock", action="store_true")
     p.add_argument("--mcp-repo", default=None)
     p.add_argument("--shutdown-only", action="store_true",
-                   help="do not run a workflow: just close a session left "
-                        "open by an earlier --keep run (closes the desktop "
-                        "gracefully, then stops the server on --port)")
+                   help="recover a held session: gracefully close only verified "
+                        "COMSOL desktops bound to --port, then stop its verified "
+                        "COMSOL server; leave unrelated processes untouched")
     args = p.parse_args()
     if args.shutdown_only:
         return shutdown_only(args.port)

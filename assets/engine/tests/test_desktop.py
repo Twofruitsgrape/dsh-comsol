@@ -14,6 +14,39 @@ def test_helpers_are_graceful_without_processes():
     assert focused["focused"] is False and focused["note"]
 
 
+def test_main_window_prefers_real_desktop_over_small_ghost(monkeypatch):
+    infos = {
+        11: {"hwnd": 11, "visible": True, "area": 40_000, "class": "CiceroUIWndFrame"},
+        12: {"hwnd": 12, "visible": True, "area": 912_000, "class": "HwndWrapper",
+             "title": "model.mph - COMSOL Multiphysics"},
+        13: {"hwnd": 13, "visible": False, "area": 2_000_000, "class": "Hidden"},
+        14: {"hwnd": 14, "visible": True, "area": 963_116, "class": "HwndWrapper",
+             "title": "ActiproWindowChromeShadow"},
+    }
+    monkeypatch.setattr(desktop, "_all_window_handles", lambda pid: [11, 12, 13, 14])
+    monkeypatch.setattr(desktop, "_window_info", lambda user32, hwnd: infos[hwnd])
+    assert desktop._main_window(4242)["hwnd"] == 12
+
+
+def test_request_close_posts_wm_close_to_main_window(monkeypatch):
+    import ctypes
+
+    seen = []
+
+    class User32:
+        @staticmethod
+        def PostMessageW(hwnd, message, wparam, lparam):
+            seen.append((hwnd, message))
+            return True
+
+    monkeypatch.setattr(desktop, "_main_window", lambda pid: {"hwnd": 77})
+    monkeypatch.setattr(
+        ctypes, "windll", type("W", (), {"user32": User32()})(), raising=False
+    )
+    assert desktop.request_close(4242) is True
+    assert seen == [(77, 0x0010), (77, 0x0010)]
+
+
 def test_close_reports_pids_it_could_not_close(monkeypatch):
     # pretend a window that never goes away
     monkeypatch.setattr(desktop, "pids_alive", lambda pids: list(pids))
@@ -23,9 +56,8 @@ def test_close_reports_pids_it_could_not_close(monkeypatch):
     assert any("never force-kill" in note for note in report["notes"])
 
 
-def test_click_dialog_button_is_noop_without_script(monkeypatch, tmp_path):
-    monkeypatch.setattr(desktop, "_DIALOG_SCRIPT", tmp_path / "missing.ps1")
-    assert desktop.click_dialog_button([1]) is None
+def test_click_dialog_button_is_noop_without_processes():
+    assert desktop.click_dialog_button([]) is None
 
 
 def test_press_dialog_default_is_noop_without_processes():

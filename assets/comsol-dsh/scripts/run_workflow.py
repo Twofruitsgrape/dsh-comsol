@@ -11,9 +11,9 @@ public MCP tools: no arbitrary code runs against COMSOL unless you pass
 --allow-code. The engine is located via COMSOL_MCP_REPO, a sibling checkout,
 or an installed comsol-mcp package, in that order.
 
-Exit codes: 0 ok, 2 start_session failed, 3 solve failed/timeout,
-4 bad arguments / preflight, 5 preflight: port busy, 6 engine contract,
-7 unexpected error, 8 solve timeout (post-processing still ran).
+Exit codes: 0 ok, 2 start_session failed, 3 solve failed,
+4 bad arguments / preflight, 5 port/model/session conflict, 6 engine contract,
+7 unexpected error, 8 solve timeout (no post-processing).
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ POLL_SECONDS = 5.0
 # against the live tool registry before any work starts, so an engine
 # version mismatch fails here instead of mid-workflow.
 REQUIRED_TOOLS = {
-    "comsol_start_session": ["model_path", "port"],
+    "comsol_start_session": ["model_path", "port", "version"],
     "comsol_attach_session": ["port", "gui"],
     "comsol_session_status": [],
     "comsol_describe_model": [],
@@ -180,7 +180,7 @@ def pick_hauto(current, override=None):
         return None
     if override is not None:
         return str(override).strip()
-    return HAUTO_FINER.get(str(current).strip(), "4")
+    return HAUTO_FINER.get(str(current).strip())
 
 
 def pick_plot_group(desc: dict, hint: str):
@@ -207,11 +207,25 @@ def pick_plot_group(desc: dict, hint: str):
         for g in groups:
             if low in str(g.get("label", "")).lower():
                 return g.get("tag"), tags
+        return None, tags
+    if low in ("auto", ""):
+        # Match the plot to the automatically selected quantity. A multiphysics
+        # model often lists Electric Potential first and Temperature later;
+        # choosing tags[0] exported the wrong plot in the real busbar run.
+        auto_needles = {
+            "T": ("temperature", "温度"),
+            "solid.mises": ("stress", "mises", "应力"),
+            "es.normE": ("field norm", "electric field", "电场"),
+        }.get(auto_expression(desc), ())
+        for g in groups:
+            label = str(g.get("label", "")).lower()
+            if any(needle in label for needle in auto_needles):
+                return g.get("tag"), tags
     return tags[0], tags
 
 
-def auto_expression(desc: dict) -> str:
-    """Post-processing variable matching the dominant physics."""
+def auto_expression(desc: dict) -> str | None:
+    """Post-processing variable for one of the known, simple physics cases."""
     blob = " ".join(
         f"{ph.get('type', '')} {ph.get('label', '')}"
         for comp in desc.get("components") or []
@@ -223,7 +237,16 @@ def auto_expression(desc: dict) -> str:
         return "solid.mises"
     if "electrostatic" in blob:
         return "es.normE"
-    return "T"
+    return None
+
+
+def _same_model_path(reported: str | None, expected: Path) -> bool:
+    if not reported:
+        return True  # GUI-owned models may omit the path; the label was checked separately.
+    try:
+        return Path(reported).resolve().samefile(expected)
+    except (OSError, ValueError):
+        return Path(reported).resolve() == expected.resolve()
 
 
 def describe_brief(desc: dict) -> str:
@@ -306,11 +329,13 @@ async def amain(args) -> int:
         return 4
     handle_lock(model, force=args.allow_live_lock)
 
-    if port_busy(args.port) and not args.reuse_port:
+    busy = port_busy(args.port)
+    if busy and not args.reuse_port:
         print(f"ABORT: port {args.port} is already listening. One workflow per "
               "port/desktop: stop the other session, or pass --reuse-port to "
               "attach to the server already there.", flush=True)
         return 5
+    args._reuse_active = bool(busy and args.reuse_port)
 
     server_env = dict(os.environ)
     server_env["PYTHONPATH"] = os.pathsep.join(
@@ -318,6 +343,10 @@ async def amain(args) -> int:
     ).rstrip(os.pathsep)
     server_env["COMSOL_MCP_HOME"] = str(home)
     server_env["COMSOL_MCP_LOG"] = "INFO"
+    if getattr(args, "version", None):
+        # The engine prepares its MPh client before the first tool call. Pin
+        # the client backend too, not just the server executable.
+        server_env["COMSOL_MCP_VERSION"] = str(args.version)
     if args.allow_code:
         server_env["COMSOL_MCP_ALLOW_CODE"] = "1"
 
@@ -355,21 +384,48 @@ async def run_workflow(session, args, model: Path) -> int:
     code = 7
     try:
         print("\n---- 1. open model ----", flush=True)
-        error, text = await call(session, "comsol_start_session",
-                                 {"model_path": str(model), "port": args.port},
-                                 show=600)
+        reusing = bool(getattr(args, "_reuse_active", False))
+        if reusing:
+            error, text = await call(session, "comsol_attach_session",
+                                     {"port": args.port, "gui": False}, show=600)
+        else:
+            start_args = {"model_path": str(model), "port": args.port}
+            version = getattr(args, "version", None)
+            if version:
+                start_args["version"] = version
+            error, text = await call(session, "comsol_start_session",
+                                     start_args, show=600)
         if error:
             print("\nABORT: could not open the model. Check COMSOL dialogs / "
                   ".mph.lock, then rerun.", flush=True)
+            # start_session may have launched our own server/desktop before
+            # timing out. Cleanup is scoped to owned resources only.
+            await cleanup(session, "ending session after failed open")
             return 2
         started_session = True
 
+        if reusing:
+            attached = (parse_result(text) or {}).get("main_model") or {}
+            if attached.get("label") != model.name:
+                print(f"ABORT: --reuse-port is connected to model "
+                      f"{attached.get('label')!r}, not requested {model.name!r}. "
+                      "The borrowed session was left untouched.", flush=True)
+                return 5
+
         error, desc_text = await call(session, "comsol_describe_model", show=300)
         desc = parse_result(desc_text) or {}
+        if reusing and not _same_model_path((desc.get("model") or {}).get("file"), model):
+            print("ABORT: --reuse-port resolved to a different file with the same "
+                  "name. The borrowed session was left untouched.", flush=True)
+            return 5
         print("  " + describe_brief(desc), flush=True)
 
         print("\n---- 2. parameters ----", flush=True)
         error, ptext = await call(session, "comsol_get_parameters", show=300)
+        if error:
+            print("ABORT: could not read existing parameters.", flush=True)
+            return 4
+        existing = (parse_result(ptext) or {}).get("parameters") or {}
         wanted = {}
         for item in args.set_param or []:
             name, sep, value = item.partition("=")
@@ -379,6 +435,11 @@ async def run_workflow(session, args, model: Path) -> int:
                 return 4
             wanted[name.strip()] = value.strip()
         if wanted:
+            missing = sorted(name for name in wanted if name not in existing)
+            if missing:
+                print(f"ABORT: parameter(s) not present in the model: {missing}. "
+                      "No parameter was changed.", flush=True)
+                return 4
             print(f"  setting {wanted}", flush=True)
             error, _ = await call(session, "comsol_set_parameters",
                                   {"parameters": wanted}, show=800)
@@ -408,24 +469,32 @@ async def run_workflow(session, args, model: Path) -> int:
                       f"({feature.get('type') or feature.get('label')})",
                       flush=True)
                 break
-        if solver_node and not args.no_solver_tweak:
+        tweak_solver = bool(getattr(args, "tweak_solver", False))
+        if solver_node and tweak_solver and not args.no_solver_tweak:
             error, gtext = await call(session, "comsol_get_property",
                                       {"node": solver_node}, show=200)
             props = (parse_result(gtext) or {}).get("properties") or {}
-            prop, new_value = None, None
-            if "stol" in props:
-                prop, new_value = "stol", "1.0E-4"
-            elif "plot" in props:
-                prop = "plot"
-                current = str((props["plot"] or {}).get("value", "on"))
-                new_value = "off" if current == "on" else "on"
-            if prop:
-                await call(session, "comsol_set_property",
-                           {"node": solver_node, "property_name": prop,
-                            "value": new_value}, show=400)
-            else:
-                print(f"  no known solver property on {solver_node}; "
-                      "skipping tweak", flush=True)
+            new_value = "1.0E-4"
+            entry = props.get("stol")
+            current = entry.get("value") if isinstance(entry, dict) else None
+            if not error and current is not None:
+                try:
+                    should_set = float(new_value) < float(str(current))
+                except (TypeError, ValueError):
+                    should_set = False
+                if should_set:
+                    await call(session, "comsol_set_property",
+                               {"node": solver_node, "property_name": "stol",
+                                "value": new_value}, show=400)
+                else:
+                    print(f"  stol={current}: keeping the existing tolerance",
+                          flush=True)
+            elif not error:
+                print(f"  no stol property on {solver_node}; skipping tweak",
+                      flush=True)
+        elif solver_node:
+            print("  solver tweak not requested; keeping existing tolerance",
+                  flush=True)
         elif not solver_node:
             print("  solver node not found; skipping tweak", flush=True)
 
@@ -436,8 +505,14 @@ async def run_workflow(session, args, model: Path) -> int:
             if meshes and meshes[0].get("tag"):
                 comp_tag, mesh_tag = comp.get("tag"), meshes[0].get("tag")
                 break
-        if args.no_mesh or comp_tag is None:
-            print("  mesh step skipped", flush=True)
+        raw_hauto = getattr(args, "hauto", None)
+        explicit_hauto = raw_hauto is not None and str(raw_hauto).strip().lower() not in (
+            "none", "keep",
+        )
+        refine_mesh = bool(getattr(args, "refine_mesh", False) or explicit_hauto)
+        if args.no_mesh or comp_tag is None or not refine_mesh:
+            print("  mesh unchanged (pass --refine-mesh or --hauto N to rebuild)",
+                  flush=True)
         else:
             size_node = f"component/{comp_tag}/mesh/{mesh_tag}/feature/size"
             error, htext = await call(session, "comsol_get_property",
@@ -447,7 +522,7 @@ async def run_workflow(session, args, model: Path) -> int:
             if not error:
                 entry = (parse_result(htext) or {}).get("hauto") or {}
                 current = entry.get("value")
-            target = pick_hauto(current, None if args.no_mesh else args.hauto)
+            target = pick_hauto(current, raw_hauto)
             if error:
                 print("  no hauto on this mesh (non-COMSOL mesh or custom "
                       "size); rebuilding as-is", flush=True)
@@ -500,27 +575,36 @@ async def run_workflow(session, args, model: Path) -> int:
                   "COMSOL error.", flush=True)
             return 3
         if state != "done":
-            print(f"SOLVE TIMEOUT after {args.timeout}s - showing whatever "
-                  "is solved so far; results may be incomplete.", flush=True)
+            print(f"SOLVE TIMEOUT after {args.timeout}s - stopping without "
+                  "post-processing partial or stale results.", flush=True)
+            return 8
 
         print("\n---- 6. results: evaluate + plot ----", flush=True)
+        post_errors = []
         expression = args.expression or auto_expression(desc)
-        eval_args = {"expression": expression}
-        if args.dataset:
-            eval_args["dataset"] = args.dataset
-        error, etext = await call(session, "comsol_evaluate", eval_args,
-                                  show=500)
-        if not error:
-            evaled = parse_result(etext) or {}
-            stats = evaled.get("statistics") or (
-                numeric_stats(evaled.get("values"))
-                if evaled.get("values") is not None else None)
-            if stats:
-                print(f"  {expression}: min={stats['min']:.6g} "
-                      f"max={stats['max']:.6g} mean={stats['mean']:.6g}",
-                      flush=True)
-            if evaled.get("file"):
-                print(f"  full values -> {evaled['file']}", flush=True)
+        if expression:
+            eval_args = {"expression": expression}
+            if args.dataset:
+                eval_args["dataset"] = args.dataset
+            error, etext = await call(session, "comsol_evaluate", eval_args,
+                                      show=500)
+            if error:
+                post_errors.append("evaluate")
+                print("  ERROR: result evaluation failed.", flush=True)
+            else:
+                evaled = parse_result(etext) or {}
+                stats = evaled.get("statistics") or (
+                    numeric_stats(evaled.get("values"))
+                    if evaled.get("values") is not None else None)
+                if stats:
+                    print(f"  {expression}: min={stats['min']:.6g} "
+                          f"max={stats['max']:.6g} mean={stats['mean']:.6g}",
+                          flush=True)
+                if evaled.get("file"):
+                    print(f"  full values -> {evaled['file']}", flush=True)
+        else:
+            print("  no automatic expression matched this physics; skipping "
+                  "evaluation (pass --expression to choose one)", flush=True)
 
         image = None
         plot_group, all_groups = pick_plot_group(desc, args.plot_hint)
@@ -528,16 +612,26 @@ async def run_workflow(session, args, model: Path) -> int:
         if plot_group:
             error, itext = await call(session, "comsol_export_plot_image",
                                       {"plot_group": plot_group}, show=400)
-            if not error:
+            if error:
+                post_errors.append("export_plot")
+                print("  ERROR: plot image export failed.", flush=True)
+            else:
                 image = (parse_result(itext) or {}).get("file")
-            await call(session, "comsol_show_results",
-                       {"plot_group": plot_group}, show=300)
+            error, _ = await call(session, "comsol_show_results",
+                                  {"plot_group": plot_group}, show=300)
+            if error:
+                post_errors.append("show_results")
+                print("  ERROR: showing results in the desktop failed.", flush=True)
             error, ftext2 = await call(session, "comsol_focus_desktop", show=300)
             for line in (ftext2 or "").splitlines():
                 if "stale_windows_hidden" in line or "focused" in line:
                     print("   focus: " + line.strip()[:100], flush=True)
+        else:
+            print("  no matching plot group; skipping image export", flush=True)
         print(f"\nWORKFLOW DONE. image={image}", flush=True)
-        code = 0 if state == "done" else 8
+        code = 0 if not post_errors else 7
+        if post_errors:
+            print(f"  post-processing errors: {post_errors}", flush=True)
 
         if args.save_as:
             print("\n---- 6.5 save solved model ----", flush=True)
@@ -558,7 +652,33 @@ async def run_workflow(session, args, model: Path) -> int:
             saved = (parse_result(stxt) or {}).get("saved_to") or str(target)
             print(f"  solved model -> {saved}", flush=True)
 
-        if not args.no_close:
+        if args.no_close:
+            print("\n---- 7. hold session for inspection ----", flush=True)
+            print("Close the COMSOL window when done; this run then cleans up "
+                  f"(max {getattr(args, 'hold_max', 1800)}s).", flush=True)
+            hold_deadline = time.time() + getattr(args, "hold_max", 1800)
+            while time.time() < hold_deadline:
+                error, stxt = await call(session, "comsol_session_status", show=0)
+                gui_alive = bool((parse_result(stxt) or {}).get("gui_pid"))
+                if not gui_alive:
+                    print("desktop closed by user.", flush=True)
+                    break
+                await asyncio.sleep(2.0)
+            else:
+                print("hold timeout; closing the desktop gracefully.", flush=True)
+            # Successful hold is a normal shutdown. An early exception still
+            # goes through finally below and never strands the engine.
+            await cleanup(session, "closing after hold")
+            started_session = False
+            for _ in range(10):
+                if not comsol_processes():
+                    break
+                await asyncio.sleep(1.0)
+            handle_lock(model, force=False)
+            print("shutdown verified" if not comsol_processes()
+                  else "NOTE: a COMSOL process is still open; its window was left untouched.",
+                  flush=True)
+        else:
             print("\n---- 7. clean shutdown ----", flush=True)
             await call(session, "comsol_end_session",
                        {"save": False, "stop_server": True, "close_gui": True},
@@ -585,7 +705,7 @@ async def run_workflow(session, args, model: Path) -> int:
         traceback.print_exc()
         code = 7
     finally:
-        if started_session and not args.no_close:
+        if started_session:
             await cleanup(session, "ending session after early exit/error")
     return code
 
@@ -640,6 +760,9 @@ def run_check_only(args) -> int:
         print("COMSOL:       " + (", ".join(roots) if roots
                                  else "NOT FOUND (set COMSOL_ROOT)"), flush=True)
         ok &= bool(installs)
+        if installs:
+            selected = cm_env.pick_installation(getattr(args, "version", None))
+            print(f"selected:     {selected.version} ({selected.root})", flush=True)
     except Exception as exc:
         print(f"COMSOL detect failed: {exc}", flush=True)
         ok = False
@@ -672,8 +795,12 @@ def main() -> int:
                         help="work dir for logs/snapshots/exports")
     parser.add_argument("--port", type=int, default=2036,
                         help="COMSOL server port")
+    parser.add_argument("--version", default=None,
+                        help="COMSOL release (e.g. 6.2); env COMSOL_MCP_VERSION; "
+                             "default: newest installed release in 6.0-6.4")
     parser.add_argument("--reuse-port", action="store_true",
-                        help="attach to a server already listening on --port")
+                        help="attach read/write to a matching model already "
+                             "open on a listening --port; foreign windows are left open")
     parser.add_argument("--timeout", type=int, default=1200,
                         help="solve poll deadline in seconds")
     parser.add_argument("--study", default=None,
@@ -686,11 +813,17 @@ def main() -> int:
                              "omit to make no parameter changes")
     parser.add_argument("--hauto", default=None,
                         help="mesh 'max element size' quality level 1-5, or "
-                             "'none' to keep; default: one step finer")
+                             "'none' to keep; implies mesh refinement")
+    parser.add_argument("--refine-mesh", action="store_true",
+                        help="opt in to one finer mesh-quality step + rebuild "
+                             "(default: keep the model's mesh unchanged)")
     parser.add_argument("--no-mesh", action="store_true",
-                        help="skip the mesh size change + rebuild")
+                        help="explicitly skip mesh changes and rebuild")
+    parser.add_argument("--tweak-solver", action="store_true",
+                        help="opt in to tightening stol to 1.0E-4 when the "
+                             "current numeric tolerance is looser")
     parser.add_argument("--no-solver-tweak", action="store_true",
-                        help="skip the solver tolerance/plot tweak")
+                        help="explicitly skip the solver tolerance tweak")
     parser.add_argument("--expression", default=None,
                         help="expression to evaluate after solving "
                              "(default: auto-pick from physics)")
@@ -698,7 +831,10 @@ def main() -> int:
                         help="'auto', a keyword like 'temperature', "
                              "or a plot group tag")
     parser.add_argument("--no-close", action="store_true",
-                        help="leave the session + desktop open at the end")
+                        help="hold the session + owned desktop open after the "
+                             "run until you close the window or --hold-max")
+    parser.add_argument("--hold-max", type=int, default=1800,
+                        help="seconds to hold the desktop with --no-close")
     parser.add_argument("--save-as", default=None, metavar="PATH",
                         help="after solving, save the solved model to this "
                              "path (never overwrites; the opened file is "
@@ -722,4 +858,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

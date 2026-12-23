@@ -8,6 +8,7 @@ import io
 import logging
 import os
 import time
+import uuid
 from pathlib import Path
 
 from .. import model_access
@@ -17,6 +18,17 @@ from ..runtime import Runtime, guarded
 log = logging.getLogger(__name__)
 
 MAX_INLINE_NUMBERS = 2000
+
+
+def _unique_tag(existing, base: str) -> str:
+    """Pick a tag absent from `existing` without touching any current node."""
+    used = {str(tag) for tag in existing}
+    if base not in used:
+        return base
+    suffix = 1
+    while f"{base}_{suffix}" in used:
+        suffix += 1
+    return f"{base}_{suffix}"
 
 
 def _flatten(data, out: list) -> None:
@@ -48,7 +60,7 @@ def _package(expression: str, data, session) -> dict:
         return result
     folder = session.home / "exports"
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"eval-{time.strftime('%Y%m%d-%H%M%S')}.csv"
+    target = folder / f"eval-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.csv"
     with target.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["index", "value"])
@@ -155,7 +167,13 @@ def register(mcp, runtime: Runtime) -> None:
                         hint="Recreate the export node and retry.",
                     )
                 if file:
-                    target.set("filename", str(Path(file).expanduser().resolve()))
+                    target_path = Path(file).expanduser().resolve()
+                    if target_path.exists():
+                        raise ModelError(
+                            f"Output file already exists: {target_path}",
+                            hint="Pass a new output file name.",
+                        )
+                    target.set("filename", str(target_path))
                 target.run()
                 return {"ran": [node], "files": [_filename_of(target)]}
             if not tags:
@@ -211,9 +229,7 @@ def register(mcp, runtime: Runtime) -> None:
                     hint="Pass a different file name.",
                 )
             exports = model.java.result().export()
-            temp_tag = "img_ai_export"
-            if temp_tag in [str(t) for t in exports.tags()]:
-                exports.remove(temp_tag)
+            temp_tag = _unique_tag(exports.tags(), "img_ai_export")
             node = exports.create(temp_tag, "Image")
             node.set("sourceobject", tag)
             node.set("filename", str(target))
@@ -289,6 +305,9 @@ def register(mcp, runtime: Runtime) -> None:
 
             session = runtime.session
             model = session.main_model()
+            # Arbitrary code is the broadest mutator in the engine. A failed
+            # checkpoint stops the call before user code is evaluated.
+            session.autosnapshot("before-run-python")
             namespace = {
                 "model": model,
                 "java": model.java,

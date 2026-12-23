@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -18,7 +19,6 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 IS_WINDOWS = sys.platform == "win32"
-_DIALOG_SCRIPT = Path(__file__).with_name("scripts") / "close_desktop_dialog.ps1"
 
 # Buttons that mean "close without saving". COMSOL 6.2 shows English labels
 # even in a Chinese UI (verified), but the localized variants are listed too.
@@ -295,7 +295,10 @@ def hide_stale_windows(pids: list[int], progress_log=None,
     hidden = 0
     for pid in pids:
         top = [_window_info(user32, hwnd) for hwnd in _all_window_handles(pid)]
-        infos = [info for info in top if info and info["visible"]]
+        infos = [
+            info for info in top
+            if info and info["visible"] and info.get("title") != "ActiproWindowChromeShadow"
+        ]
         if not infos:
             continue
         main_area = max(info["area"] for info in infos)
@@ -333,6 +336,56 @@ def hide_ime_ghosts(pids: list[int]) -> int:
     return hide_stale_windows(pids)
 
 
+def _main_window(pid: int) -> dict | None:
+    """The largest visible top-level window of one process, ignoring ghosts."""
+    if not IS_WINDOWS:
+        return None
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    candidates = []
+    for hwnd in _all_window_handles(pid):
+        info = _window_info(user32, hwnd)
+        if (
+            info
+            and info.get("visible")
+            and info.get("area", 0) > 0
+            and info.get("class") not in _BAD_CHILD_CLASSES
+            # COMSOL 6.4 (ComsolUI.exe / Actipro chrome) creates a large
+            # invisible-content shadow window that can be slightly larger
+            # than the real desktop window. Closing the shadow did nothing.
+            and info.get("title") != "ActiproWindowChromeShadow"
+        ):
+            candidates.append(info)
+    comsol = [info for info in candidates if "COMSOL Multiphysics" in info.get("title", "")]
+    return max(comsol or candidates, key=lambda info: info["area"], default=None)
+
+
+def request_close(pid: int) -> bool:
+    """Post WM_CLOSE twice to the process's main window (never a force-kill).
+
+    Real COMSOL 6.2 needed two close requests: the first was accepted by
+    PostMessage but the save-changes prompt appeared only after a second
+    request (or after the engine disconnected). Two requests still just ask
+    the window to close normally; no forced termination is involved.
+    """
+    if not IS_WINDOWS:
+        return False
+    main = _main_window(pid)
+    if not main:
+        return False
+    import ctypes
+
+    try:
+        posted = bool(ctypes.windll.user32.PostMessageW(main["hwnd"], 0x0010, 0, 0))
+        time.sleep(0.4)
+        posted = bool(ctypes.windll.user32.PostMessageW(main["hwnd"], 0x0010, 0, 0)) or posted
+        return posted
+    except Exception as exc:  # pragma: no cover - platform specific
+        log.debug("WM_CLOSE to pid %s failed: %s", pid, exc)
+        return False
+
+
 def focus(pids: list[int]) -> dict:
     """Bring the first COMSOL desktop window of `pids` to the foreground."""
     if not pids:
@@ -344,39 +397,93 @@ def focus(pids: list[int]) -> dict:
         }
     import ctypes
 
-    user32 = ctypes.windll.user32
     for pid in pids:
-        for hwnd in _window_handles(pid):
-            try:
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                user32.SetForegroundWindow(hwnd)
-                time.sleep(0.4)
-                return {"focused": True, "pid": pid, "hwnd": hwnd}
-            except Exception as exc:
-                log.debug("Could not focus window %s: %s", hwnd, exc)
+        main = _main_window(pid)
+        if not main:
+            continue
+        hwnd = main["hwnd"]
+        try:
+            user32 = ctypes.windll.user32
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.4)
+            return {"focused": True, "pid": pid, "hwnd": hwnd}
+        except Exception as exc:
+            log.debug("Could not focus window %s: %s", hwnd, exc)
     return {"focused": False, "note": "No visible COMSOL window was found for the running client."}
 
 
 def click_dialog_button(pids: list[int], names: tuple[str, ...] = DISMISS_BUTTONS) -> str | None:
-    """Click a matching button in a COMSOL dialog. Returns the button name clicked."""
-    if not IS_WINDOWS or not _DIALOG_SCRIPT.exists():
+    """Click a matching button in an owned COMSOL dialog; return its label."""
+    if not IS_WINDOWS or not pids:
         return None
-    result = _run(
-        [
-            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", str(_DIALOG_SCRIPT),
-            "-Names", ",".join(names),
-            "-Pids", ",".join(str(pid) for pid in pids),
-        ],
-        timeout=30,
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def window_text(hwnd):
+        text = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(hwnd, text, 512)
+        return text.value
+
+    def class_name(hwnd):
+        cls = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, 128)
+        return cls.value
+
+    def normalize(raw):
+        # Remove accelerator suffix such as "(&N)" / "(&Y)" and spaces/&.
+        return re.sub(r"[\s&]", "", re.sub(r"[\(（].*?[\)）]", "", str(raw))).lower()
+
+    targets = {normalize(name) for name in names if normalize(name)}
+    # IDNO is stable across UI languages. The real zh-CN COMSOL 6.2 prompt
+    # labels it "否(&N)"; the earlier PowerShell helper failed to match it.
+    want_no = bool(targets & {"no", "否"})
+    diagnostics = []
+    for pid in pids:
+        for dialog in _all_window_handles(pid):
+            visible = bool(user32.IsWindowVisible(dialog))
+            cls = class_name(dialog)
+            if visible and cls not in _BAD_CHILD_CLASSES:
+                diagnostics.append((pid, int(dialog), cls, window_text(dialog)))
+            if not visible or cls != "#32770":
+                continue
+            buttons = []
+
+            def collect(child, _lparam, found=buttons):
+                if user32.IsWindowVisible(child) and class_name(child).lower() == "button":
+                    found.append(
+                        (int(child), user32.GetDlgCtrlID(child), window_text(child))
+                    )
+                return True
+
+            user32.EnumChildWindows(dialog, callback_type(collect), 0)
+            diagnostics.append(("buttons", [(b[1], b[2]) for b in buttons]))
+            selected = next((b for b in buttons if want_no and b[1] == 7), None)
+            if selected is None:
+                selected = next(
+                    (
+                        b for b in buttons
+                        if any(normalize(b[2]).startswith(target) for target in targets)
+                    ),
+                    None,
+                )
+            if selected is None:
+                continue
+            hwnd, ctrl_id, label = selected
+            user32.ShowWindow(dialog, 9)
+            user32.SetForegroundWindow(dialog)
+            time.sleep(0.15)
+            user32.SendMessageW(hwnd, 0x00F5, 0, 0)  # BM_CLICK
+            log.info("Clicked dialog button %r in pid=%s dialog=%s", label, pid, dialog)
+            return label or (f"IDNO({ctrl_id})" if ctrl_id == 7 else str(ctrl_id))
+    log.info(
+        "Dialog click helper found no matching button in pid(s) %s; diagnostics=%s",
+        pids,
+        diagnostics,
     )
-    if result is None:
-        return None
-    for line in (result.stdout or "").splitlines():
-        if line.startswith("CLICKED:"):
-            return line.split(":", 1)[1].strip()
-    log.info("Dialog click helper found no button (rc=%s): %s",
-             result.returncode, (result.stdout or result.stderr or "").strip()[:800])
     return None
 
 
@@ -402,6 +509,24 @@ def press_dialog_default(pids: list[int]) -> bool:
 
     user32 = ctypes.windll.user32
     pressed = False
+
+    def has_yes_no_buttons(hwnd: int) -> bool:
+        """Recognise standard save prompts even when their caption is just COMSOL."""
+        from ctypes import wintypes
+
+        ids = set()
+        callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def collect(child, _lparam):
+            cls = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(child, cls, 64)
+            if cls.value == "Button":
+                ids.add(int(user32.GetDlgCtrlID(child)))
+            return True
+
+        user32.EnumChildWindows(hwnd, callback_type(collect), 0)
+        return 6 in ids and 7 in ids  # IDYES and IDNO
+
     for pid in pids:
         infos = [info for info in
                  (_window_info(user32, hwnd) for hwnd in _all_window_handles(pid))
@@ -417,6 +542,8 @@ def press_dialog_default(pids: list[int]) -> bool:
             title = str(info.get("title", "")).lower()
             if any(marker in title for marker in _SAVE_CAPTION_MARKERS):
                 continue           # never Enter on a save-changes prompt
+            if has_yes_no_buttons(info["hwnd"]):
+                continue           # localized COMSOL save prompt, default may be Yes
             if any(marker.lower() in title for marker in BUSY_DIALOG_MARKERS):
                 # Enter would press Quit there, which CANCELS the pending
                 # close operation the dialog is only waiting for.
@@ -450,24 +577,25 @@ def close(pids: list[int], dismiss_save_dialog: bool = True, timeout: float = 45
         return report
 
     for pid in pids:
-        _run(["taskkill", "/PID", str(pid)])  # WM_CLOSE: graceful, no /F
+        # Post WM_CLOSE to the real main COMSOL window. `taskkill /PID` reports
+        # success here without asking this Java/SWT window to close (observed
+        # on real 6.2), leaving the GUI and server alive until the engine dies.
+        if not request_close(pid):
+            _run(["taskkill", "/PID", str(pid)])  # best-effort fallback, never /F
 
     deadline = time.monotonic() + timeout
     first_round = True
     while time.monotonic() < deadline:
         if not pids_alive(pids):
             break
-        # Give the dialog a moment to appear, then make sure the COMSOL window
-        # is on top: the click is a real mouse click at screen coordinates and
-        # would otherwise land on whatever window covers that spot.
+        # Give the dialog a moment to appear. Do not restore/focus the main
+        # window here: doing that while the close is pending delayed or
+        # cancelled the save prompt in a real 6.2 run. click_dialog_button
+        # raises only the actual dialog immediately before clicking it.
         time.sleep(3.0 if first_round else 1.5)
         first_round = False
         if dismiss_save_dialog:
-            focus(pids)
-            # raising the window re-shows the IME ghost; sweep it away before
-            # the click so it cannot cover the dialog buttons.
-            hide_stale_windows(pids)
-            time.sleep(0.6)
+            time.sleep(0.2)
             # Answer the save-changes prompt with No / 否. Do NOT touch the
             # "服务器忙 / waiting for the server" modal: that is the desktop's
             # own wait dialog for its pending close operation - clicking its

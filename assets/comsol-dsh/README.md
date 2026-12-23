@@ -28,7 +28,9 @@ cd "$env:USERPROFILE\.dsh\profiles\desktop"; pnpm install
 A plain skill drop also works without the plugin: copy this folder to
 `%USERPROFILE%\.dsh\skills\comsol-dsh` (then there is no toggle).
 
-Requires: COMSOL 6.0-6.3 (verified 6.2), Python 3.10+, the `mcp` package, and
+Requires: COMSOL 6.0-6.4 (verified on 6.2 and 6.4; newest release in that range is
+preferred, `--version`/`COMSOL_MCP_VERSION` pins a choice, 6.5+ is unverified opt-in),
+Python 3.10+, the `mcp` package, and
 a `comsol-mcp` checkout. The runner finds the engine via `COMSOL_MCP_REPO` /
 `--mcp-repo`, a sibling `comsol-mcp/` folder, or an installed package - in
 that order, always preferring the checkout's `src/`.
@@ -42,19 +44,23 @@ python scripts/run_workflow.py --model "<abs>.mph" --home "<dir>" --check
 python scripts/run_workflow.py --model "<abs>.mph" --home "<dir>" --set-param I=200[A]
 ```
 
-Defaults are safe on any model: no parameter changes unless `--set-param`,
-expression auto-picked from the physics, plot group auto-picked by label,
-mesh one `hauto` step finer (or `--no-mesh` / `--hauto none`). Full options:
-`--set-param NAME=VALUE` (repeatable), `--study`, `--dataset`, `--hauto`,
-`--no-mesh`, `--no-solver-tweak`, `--expression`, `--plot-hint`, `--port`,
-`--reuse-port`, `--timeout`, `--no-close`, `--allow-code`, `--mcp-repo`.
+Defaults preserve the model: no parameter changes unless `--set-param` names an
+existing parameter, and mesh/solver settings stay unchanged. Opt in with
+`--refine-mesh`, `--hauto N`, or `--tweak-solver` (the latter only tightens a
+looser numeric `stol`). Full options: `--version`, `--set-param NAME=VALUE`
+(repeatable), `--study`, `--dataset`, `--hauto`, `--refine-mesh`, `--no-mesh`,
+`--tweak-solver`, `--no-solver-tweak`, `--expression`, `--plot-hint`, `--port`,
+`--reuse-port`, `--timeout`, `--no-close`, `--hold-max`, `--allow-code`,
+`--mcp-repo`.
 
-Guards built in: refuses a busy port (`--reuse-port` to attach), only deletes
-`<model>.mph.lock` when no COMSOL process is live, verifies every tool the
-workflow needs against the engine's live registry before starting, and ends
-the session cleanly even on early failure. Run in a **foreground** terminal to
-see the COMSOL window; a background task's window is invisible on Windows
-(session isolation).
+Guards built in: refuses a busy port (`--reuse-port` borrows only a matching
+model and leaves the existing desktop/server open), only deletes `<model>.mph.lock`
+when no COMSOL process is live, verifies every tool the workflow needs against
+the engine's live registry before starting, and manages only processes it
+launched. A timeout returns 8 without post-processing partial results;
+`--no-close` really holds the owned window until closed or `--hold-max`. Run in
+a **foreground** terminal to see the COMSOL window; a background task's window
+is invisible on Windows (session isolation).
 
 ## Transient workflow
 
@@ -69,11 +75,14 @@ python scripts/run_transient.py --model "<in>.mph" --home "<dir>" `
 ```
 
 Requires `--allow-code` (structural edits run through comsol_run_python).
-Never overwrites the output path and never touches the input file. After the
-solve the session **stays open so you can inspect the results in the COMSOL
-window** - close the window and it cleans itself up (`--hold-max` caps the
-wait, `--close` skips the hold, `--shutdown-only --port N` recovers a session
-left behind by an interrupted run).
+Never overwrites the output path and never touches the input file. Existing
+function/study tags stop the run before editing; solver/temp/export tags and CSV
+names are collision-free. Verification checks finite multi-step output and the
+response direction from `--delta-k`. After solving and plot binding the session
+**stays open so you can inspect the results in the COMSOL window** - close the
+window and it cleans itself up (`--hold-max` caps the wait, `--close` skips the
+hold, `--shutdown-only --port N` only acts on a verified COMSOL server/desktop
+pair bound to that port and never force-kills a desktop).
 
 ## Tests
 
@@ -127,8 +136,9 @@ COMSOL 6.2 + MPh 1.4 + Python 3.12, `busbar_terminal.mph` (case library):
 - transient: `hf1.Text -> Tbc(t)=293.15+60(1-e^(-t/15))` -> std2 0-60 s ->
   COMSOL desktop progress window -> result loaded into `pg3` -> 1392 nodes x
   61 steps, maxT 293.15 -> 307.90 K (+14.75 K) -> saved -> clean shutdown.
-- offline: 35 skill tests + 58 engine tests green; bundle resolves its own
-  vendored engine and loads as a plugin.
+- offline: 44 skill tests + 74 engine tests green; Node provider tests also pass
+  against the installed DSH `SkillRegistry`; bundle resolves its own vendored
+  engine and loads as a plugin.
 Artifacts: `<home>/exports/` (PNG + CSV), `<home>/history/` (snapshots),
 `<home>/logs/` (progress + engine log).
 
@@ -144,7 +154,3 @@ confirmation; getter/setter parameter-name trap (`property` vs
 
 MIT - see [LICENSE](LICENSE). COMSOL is a trademark of COMSOL AB; this
 project is not affiliated with or endorsed by COMSOL AB.
-
-
-
-
