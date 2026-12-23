@@ -1,8 +1,16 @@
 {
   "name": "dsh-comsol",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "COMSOL Multiphysics workflow for DSH: the comsol-dsh agent skill (open a model in the desktop, edit parameters, rebuild the mesh, tune the solver, run steady or time-dependent studies with live progress, load results into the desktop plot, evaluate and export) on the bundled comsol-mcp engine. Toggle the plugin to enable/disable the skill everywhere.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Twofruitsgrape/dsh-comsol.git"
+  },
+  "homepage": "https://github.com/Twofruitsgrape/dsh-comsol#readme",
+  "bugs": {
+    "url": "https://github.com/Twofruitsgrape/dsh-comsol/issues"
+  },
   "main": "./index.js",
   "scripts": {
     "test": "node --test tests/*.test.mjs"
@@ -13,7 +21,17 @@
   },
   "files": [
     "index.js",
-    "assets",
+    "assets/comsol-dsh/SKILL.md",
+    "assets/comsol-dsh/LICENSE",
+    "assets/comsol-dsh/README.md",
+    "assets/comsol-dsh/pytest.ini",
+    "assets/comsol-dsh/ruff.toml",
+    "assets/comsol-dsh/scripts",
+    "assets/engine/LICENSE",
+    "assets/engine/README.md",
+    "assets/engine/pyproject.toml",
+    "assets/engine/src",
+    "assets/market",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
